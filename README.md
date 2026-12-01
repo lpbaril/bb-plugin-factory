@@ -77,6 +77,8 @@ Settings → Plugins → Factory, or `bb plugin config factory`:
   - **Checking it:** `bb factory lead-context APP` shows how full the Lead's context is and
     when the factory last compacted it. Health's **Where tokens go** shows the effect on
     the Lead's cached tokens per turn.
+- **Scan PRs with Rafter** (on by default): turn off to stop new Rafter scans
+  without removing the key; the Security reviewer then reviews the diff by hand.
 - **Rafter API key** and an optional GitHub token for Rafter (both secret).
 - **When the shadow security reviewer runs**: off, the next N PRs, or every
   sensitive PR.

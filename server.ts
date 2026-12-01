@@ -2196,10 +2196,17 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: z.number().int().min(0).max(50),
       default: 0,
     },
+    rafterScans: {
+      type: "boolean",
+      label: "Scan PRs with Rafter",
+      description:
+        "When on and an API key is set, each factory PR is scanned by Rafter before the Security reviewer starts. Turn off to keep the key but have the Security reviewer review the diff by hand. Scans already running still finish.",
+      default: true,
+    },
     rafterApiKey: {
       type: "string",
       label: "Rafter API key",
-      description: "Needs the Read & Scan scope. Leave empty to run the Security reviewer without Rafter.",
+      description: "Needs the Read & Scan scope. Scans also need \"Scan PRs with Rafter\" on.",
       secret: true,
     },
     rafterGithubToken: {
@@ -3048,11 +3055,11 @@ export default async function plugin(bb: BbPluginApi) {
     }
     // The latest scan decides, so this clears itself once scans work again.
     const latestScan = factory.prs.flatMap((pr) => pr.scans).sort((a, b) => a.startedAt.localeCompare(b.startedAt)).at(-1);
-    if ((await rafterKey()) !== null && latestScan?.status === "failed" && /quota/i.test(latestScan.error ?? "")) {
+    if ((await rafterEnabled()) && latestScan?.status === "failed" && /quota/i.test(latestScan.error ?? "")) {
       recommendedActions.push({
         id: "rafter-quota",
         title: "Rafter scans are failing because the quota is used up",
-        detail: "PRs aren't being scanned, and the Security reviewer is reviewing by hand. Add quota, or remove the Rafter API key in the plugin settings to turn scans off.",
+        detail: "PRs aren't being scanned, and the Security reviewer is reviewing by hand. Add quota, or turn off “Scan PRs with Rafter” in the plugin settings.",
         command: "bb factory rafter check",
         tone: "warn",
       });
@@ -4526,6 +4533,11 @@ export default async function plugin(bb: BbPluginApi) {
     const { rafterApiKey } = await settings.get();
     return typeof rafterApiKey === "string" && rafterApiKey.trim() !== "" ? rafterApiKey.trim() : null;
   }
+  /** Start new scans only when the switch is on and a key is set. Running scans keep polling with the key. */
+  async function rafterEnabled(): Promise<boolean> {
+    const { rafterScans } = await settings.get();
+    return rafterScans !== false && (await rafterKey()) !== null;
+  }
   async function rafterStart(repo: string, branch: string): Promise<{ scanId: string } | { error: string }> {
     const key = await rafterKey();
     if (key === null) return { error: "no Rafter API key is set" };
@@ -4950,7 +4962,7 @@ ${sections.join("\n\n---\n\n")}`;
     await startPrReviewer(factory.prefix, gp.number, "review1", null, null);
     if (deep) await startPrReviewer(factory.prefix, gp.number, "review2", null, null);
     let securityNote = "";
-    if ((await rafterKey()) !== null) {
+    if (await rafterEnabled()) {
       const error = await startScan(factory.prefix, repo, gp.number, "open");
       if (error === null) securityNote = " A Rafter scan is running; the Security reviewer starts when it finishes.";
       else {
@@ -6293,7 +6305,7 @@ ${sections.join("\n\n---\n\n")}`;
         target.isDraft = false;
       }
     });
-    if ((await rafterKey()) !== null && !finalScanSpent(pr)) {
+    if ((await rafterEnabled()) && !finalScanSpent(pr)) {
       await startScan(factory.prefix, repo, pr.number, "ready");
     }
     const labels = roles.map((role) => `${ROLES[role].label} ✓`).join(", ");
@@ -6564,7 +6576,7 @@ ${sections.join("\n\n---\n\n")}`;
             const target = current.prs.find((pr) => pr.number === gp.number);
             if (target !== undefined) target.isDraft = gp.isDraft;
           });
-          if (!gp.isDraft && (await rafterKey()) !== null && !finalScanSpent(known)) {
+          if (!gp.isDraft && (await rafterEnabled()) && !finalScanSpent(known)) {
             await startScan(prefix, repo, gp.number, "ready");
           }
         }
@@ -8905,10 +8917,14 @@ ${findings}`;
             if (response.status !== 200) {
               throw new PluginCliError(`Rafter rejected the key (HTTP ${response.status}): ${text.slice(0, 200)}`, { code: "rafter_key_rejected" });
             }
-            const { rafterGithubToken } = await settings.get();
+            const { rafterGithubToken, rafterScans } = await settings.get();
+            const scansOn = rafterScans !== false;
             const tokenSet = typeof rafterGithubToken === "string" && rafterGithubToken.trim() !== "";
-            if (input.options.json) return { exitCode: 0, stdout: JSON.stringify({ ok: true, usage: JSON.parse(text), githubTokenSet: tokenSet }) };
-            return { exitCode: 0, stdout: `Rafter key works. GitHub token for Rafter: ${tokenSet ? "set" : "not set"}.\nUsage: ${text}` };
+            if (input.options.json) return { exitCode: 0, stdout: JSON.stringify({ ok: true, usage: JSON.parse(text), githubTokenSet: tokenSet, scansOn }) };
+            return {
+              exitCode: 0,
+              stdout: `Rafter key works. Scans: ${scansOn ? "on" : "off (Settings → Plugins → Factory → Scan PRs with Rafter)"}. GitHub token for Rafter: ${tokenSet ? "set" : "not set"}.\nUsage: ${text}`,
+            };
           },
         }),
         "shadow compare": cliCommand({

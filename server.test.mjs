@@ -1767,6 +1767,21 @@ test('with a final scan running, the Lead is told to wait, then told it can merg
   assert.ok(cleared.messages.some(message => /every approval on its latest commit/.test(message.input[0].text) && /Merge it with/.test(message.input[0].text)));
 });
 
+test('with Rafter switched off, a PR marked ready starts no scan even with a key set', async t => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => { calls.push(String(url)); return new Response(JSON.stringify({ scan_id: 'scan_1' }), { status: 200 }); });
+  const { messages, stored } = await watchOnce(t, {
+    initial: { mergePolicy: 'when-green' },
+    pr: { number: 7, headSha: SHA_A, isDraft: true, deep: false, shadow: false, reviews: [approved('review1', SHA_A), approved('security', SHA_A)] },
+    live: { headRefOid: SHA_A },
+    settings: { rafterApiKey: 'test-key', rafterScans: false },
+  });
+  assert.ok(!calls.some(url => url.includes('rafter.so')), 'Rafter is not called');
+  assert.deepEqual((await stored()).scans, []);
+  const ready = messages.find(message => /marked ready for review/.test(message.input[0].text));
+  assert.doesNotMatch(ready.input[0].text, /final security scan is running/);
+});
+
 test('a PR missing from the GitHub list still gets its gates', async t => {
   const calls = [];
   const { harness, spawns } = await fixture(t, false, { repo: 'owner/repo', prs: [prRecord({ reviews: [approved('review1', SHA_A), approved('security', SHA_A)] }), prRecord({ number: 8, url: 'u8', reviews: [] })] }, {
@@ -2537,6 +2552,8 @@ test('doctor warns about Rafter quota only while the latest scan is failing for 
   assert.ok(!recovered.some(entry => entry.id === 'rafter-quota'), 'clears itself');
   const noKey = await doctorFixture(t, prs(scan('failed', '2026-11-02T00:00:00Z', quota)), {}, {});
   assert.ok(!noKey.some(entry => entry.id === 'rafter-quota'), 'scans were turned off');
+  const switchedOff = await doctorFixture(t, prs(scan('failed', '2026-11-02T00:00:00Z', quota)), {}, { rafterApiKey: 'k', rafterScans: false });
+  assert.ok(!switchedOff.some(entry => entry.id === 'rafter-quota'), 'scans were switched off with the key kept');
   const otherError = await doctorFixture(t, prs(scan('failed', '2026-11-02T00:00:00Z', 'HTTP 500')), {}, { rafterApiKey: 'k' });
   assert.ok(!otherError.some(entry => entry.id === 'rafter-quota'));
 });
