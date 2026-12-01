@@ -675,6 +675,17 @@ const BUILD_HOLDOUT_BRIEF = `## Holdout scenarios
 
 QA also checks this task against hidden scenarios, written from the original request by another agent. Don't look for them or ask for them: build the whole request, its failure cases included, not only what the plan's checks name.`;
 
+/**
+ * QA and reviewers share the builder's worktree. Their builds go in its own build folders, which go with
+ * the worktree, and anything extra in one folder of theirs, deleted once their verdict is recorded.
+ */
+export const SHARED_WORKTREE_DISK = `## Disk space
+
+You share the builder's worktree, and its build folders go with it when the task is finished.
+
+- Build and test in the worktree's usual build folders. Put anything else (a TMPDIR, a separate build target, logs, probe copies) under \`.factory-tmp/$BB_THREAD_ID/\` in this worktree, never in \`/tmp\`, the project checkout, or a copy or clone of the repository elsewhere. \`.factory-tmp/\` is git-ignored through \`.git/info/exclude\`; add that line if it's missing.
+- Once your verdict is recorded, delete \`.factory-tmp/$BB_THREAD_ID/\` and anything else you created for this check, except the files a comment you posted cites and your own coverage list.`;
+
 export function workerPrompt(args: {
   visualProof?: boolean;
   holdouts?: boolean;
@@ -717,6 +728,7 @@ You are part of the "${args.factoryName}" software factory. ${isShadow ? "The fa
 
 ${CULTURE}
 ${args.evidenceContract ? `\n${evidenceBrief(args.role, args.task.key)}\n` : ""}${args.holdouts && args.role === "qa" ? `\n${qaHoldoutBrief(args.task.key)}\n` : ""}${args.visualProof && args.role === "qa" ? `\n${qaVisualProofBrief(args.task.key)}\n` : ""}${args.holdouts && args.role === "build" ? `\n${BUILD_HOLDOUT_BRIEF}\n` : ""}
+${ROLES[args.role].environment === "builder-worktree" ? `\n${SHARED_WORKTREE_DISK}\n` : ""}
 ${trackerCommands(args.prefix)}
 
 ## Your task: ${args.task.key} · ${args.task.title}

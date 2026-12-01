@@ -586,6 +586,26 @@ Planner-only task with a READY plan still shows as waiting for a Builder, so mar
 long-running task with `bb factory task-kind APP-88 coordination` or `person` to stop
 reporting it, and `work` to undo that. The Lead or you can set this.
 
+## Cleaning up finished tasks
+
+Each Builder or Designer gets its own worktree, and a repository's `.bb-env-setup.sh` may
+give each worktree build caches outside it. bb removes a worktree, running the repository's
+`.bb-env-teardown.sh`, only once every thread on it is archived. With task cleanup on:
+
+- When a task is **Done** or **Canceled**, the factory clears the caches of the worktrees its
+  agents ran in: it runs the repository's `.bb-env-teardown.sh` there, then deletes the files
+  git ignores (build output, dependencies). Committed and untracked work stays.
+- **24 hours later**, it archives the task's agent threads on those worktrees, so bb removes
+  them and deletes each branch whose commits are safe on the remote or merged.
+- A worktree with any other thread on it (yours, or another task's agent) or a turn still
+  running is left alone and tried again later. A task moved back out of Done is forgotten.
+- QA and reviewers build in the builder's worktree, keep anything extra in
+  `.factory-tmp/<their thread id>/`, and delete it once their verdict is recorded.
+
+Task cleanup is on for new factories. Existing factories turn it on with
+`bb factory cleanup APP on`, or from **Settings** on the Factory page; tasks already finished
+count from that moment. `bb factory cleanup APP` shows how many finished tasks are cleaned up.
+
 ## Storage and recovery
 
 Factory keeps only a fixed-size locator in each `factory:<PREFIX>` KV entry.

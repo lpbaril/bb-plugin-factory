@@ -97,6 +97,18 @@ export const hostContract = defineRpcContract({
     /** missing: there was no such branch, which needs nothing more. */
     output: z.object({ deleted: z.boolean(), missing: z.boolean(), error: z.string().nullable() }),
   },
+  clear_worktree_caches: {
+    input: z.object({
+      /** The project's own checkout: the worktree must be a linked worktree of this repository. */
+      projectPath: z.string().min(1).max(4096),
+      worktreePath: z.string().min(1).max(4096),
+    }),
+    /**
+     * teardown: the repository's .bb-env-teardown.sh exit code, or null when it has none. cleaned:
+     * git removed the worktree's ignored files. error: why nothing was done, or what failed.
+     */
+    output: z.object({ teardown: z.number().nullable(), cleaned: z.boolean(), error: z.string().nullable() }),
+  },
   inspect_repo: {
     input: z.object({
       projectPath: z.string().min(1).max(4096),
