@@ -7843,3 +7843,145 @@ test('the same gotchas reach the Lead once per task', async t => {
   assert.match(again.stdout, /already reached the Lead/);
   assert.equal(messages.filter(message => /proposed a gotcha/.test(message.input[0].text)).length, 1);
 });
+
+// ----- Cleanup of finished tasks -----
+
+async function cleanupFixture(t, { initial = {}, tasks, threads, clearFails = false } = {}) {
+  const hostCalls = [];
+  const archived = [];
+  const listed = (thread) => ({ archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle', ...thread, environmentPath: thread.environmentId === null ? null : `/wt/${thread.environmentId}` });
+  const all = threads.map(listed);
+  const result = await fixture(t, false, {
+    taskCleanupEnabled: true,
+    agents: [
+      { threadId: 'thr_b1', role: 'build', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_q1', role: 'qa', taskKey: 'TEST-1', providerId: 'codex', createdAt: '', pr: null },
+      { threadId: 'thr_p1', role: 'plan', taskKey: 'TEST-1', providerId: 'claude-code', createdAt: '', pr: null },
+      { threadId: 'thr_b2', role: 'build', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
+    ],
+    ...initial,
+  }, {
+    projectPath: '/repo/test',
+    hostRpc: async ({ method, input }) => {
+      if (method === 'clear_worktree_caches') { hostCalls.push(input); return clearFails ? { teardown: null, cleaned: false, error: 'not a worktree' } : { teardown: 0, cleaned: true, error: null }; }
+      return { code: 0, stdout: '[]', stderr: '' };
+    },
+    tasksRpc: async ({ method }) => {
+      if (method === 'listTasks') return { tasks: tasks.map(([key, status]) => ({ id: `task_${key}`, key, projectId: 'tracker', title: key, description: '', status, priority: 'none', position: 0, labelIds: [], createdAt: '', updatedAt: '' })) };
+      return undefined;
+    },
+    threads: {
+      list: async ({ threadIds, environmentId }) => all.filter(thread => (threadIds === undefined || threadIds.includes(thread.id)) && (environmentId === undefined || thread.environmentId === environmentId)),
+      archive: async ({ threadId }) => { archived.push(threadId); return {}; },
+    },
+  });
+  const pass = async () => {
+    const service = result.harness.behavior.runService('cleanup-watch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    service.controller.abort();
+    await service.done;
+  };
+  const read = () => createFactoryStorage(result.bb.storage, value => value).read('TEST');
+  return { ...result, hostCalls, archived, pass, read };
+}
+
+const builderAndQa = [
+  { id: 'thr_b1', environmentId: 'env_b1' },
+  { id: 'thr_q1', environmentId: 'env_b1' },
+  { id: 'thr_p1', environmentId: 'env_project', environmentIsWorktree: false, environmentWorkspaceDisplayKind: 'other' },
+  { id: 'thr_b2', environmentId: 'env_b2' },
+];
+
+test('a finished task\'s worktree caches are cleared at once, and its threads archived only after the grace period', async t => {
+  const { hostCalls, archived, pass, read } = await cleanupFixture(t, { tasks: [['TEST-1', 'done'], ['TEST-2', 'in_progress']], threads: builderAndQa });
+  await pass();
+  assert.deepEqual(hostCalls, [{ projectPath: '/repo/test', worktreePath: '/wt/env_b1' }], 'only the finished task\'s worktree, once, and never the project checkout');
+  assert.deepEqual(archived, [], 'its worktree stays for a day');
+  const record = (await read()).taskCleanups['TEST-1'];
+  assert.ok(record.cachesClearedAt !== null);
+  assert.equal(record.archivedAt, null);
+  assert.equal((await read()).taskCleanups['TEST-2'], undefined, 'an open task is left alone');
+  await pass();
+  assert.equal(hostCalls.length, 1, 'caches are cleared once');
+});
+
+test('after the grace period, the task\'s own threads on its worktree are archived so bb removes it', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const { hostCalls, archived, pass, read } = await cleanupFixture(t, {
+    initial: { taskCleanups: { 'TEST-1': { doneAt: dayAgo, cachesClearedAt: dayAgo, archivedAt: null } } },
+    tasks: [['TEST-1', 'canceled'], ['TEST-2', 'in_progress']],
+    threads: builderAndQa,
+  });
+  await pass();
+  assert.deepEqual(hostCalls, [], 'caches were already cleared');
+  assert.deepEqual(archived.sort(), ['thr_b1', 'thr_q1'], 'not the Planner in the project checkout, nor another task\'s Builder');
+  assert.ok((await read()).taskCleanups['TEST-1'].archivedAt !== null);
+});
+
+test('a worktree with someone else\'s thread or a running turn is left alone', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const threads = [
+    { id: 'thr_b1', environmentId: 'env_b1' },
+    { id: 'thr_mine', environmentId: 'env_b1' },
+    { id: 'thr_q1', environmentId: 'env_q1', status: 'active' },
+  ];
+  const { hostCalls, archived, pass, read } = await cleanupFixture(t, {
+    initial: { taskCleanups: { 'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null } } },
+    tasks: [['TEST-1', 'done']],
+    threads,
+  });
+  await pass();
+  assert.deepEqual(hostCalls, []);
+  assert.deepEqual(archived, []);
+  const record = (await read()).taskCleanups['TEST-1'];
+  assert.equal(record.cachesClearedAt, null);
+  assert.equal(record.archivedAt, null, 'tried again on a later pass');
+});
+
+test('a failed cache clear archives nothing, and a task moved back out of Done is forgotten', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const { hostCalls, archived, pass, read } = await cleanupFixture(t, {
+    initial: { taskCleanups: { 'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null }, 'TEST-2': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null } } },
+    tasks: [['TEST-1', 'done'], ['TEST-2', 'todo']],
+    threads: builderAndQa,
+    clearFails: true,
+  });
+  await pass();
+  assert.equal(hostCalls.length, 1);
+  assert.deepEqual(archived, [], 'a worktree whose caches weren\'t cleared isn\'t handed to bb either');
+  const factory = await read();
+  assert.equal(factory.taskCleanups['TEST-1'].cachesClearedAt, null);
+  assert.equal(factory.taskCleanups['TEST-2'], undefined);
+});
+
+test('with task cleanup off, nothing is cleared or archived', async t => {
+  const { hostCalls, archived, pass, read } = await cleanupFixture(t, { initial: { taskCleanupEnabled: false }, tasks: [['TEST-1', 'done']], threads: builderAndQa });
+  await pass();
+  assert.deepEqual(hostCalls, []);
+  assert.deepEqual(archived, []);
+  assert.deepEqual((await read()).taskCleanups, {});
+});
+
+test('only the person turns task cleanup on or off, from the CLI', async t => {
+  const { harness, read } = await cleanupFixture(t, { initial: { taskCleanupEnabled: false }, tasks: [], threads: [] });
+  assert.equal((await harness.behavior.runCli(['cleanup', 'TEST', 'on'], { threadId: 'thr_lead' })).exitCode !== 0, true);
+  assert.equal((await read()).taskCleanupEnabled, false);
+  const on = await harness.behavior.runCli(['cleanup', 'TEST', 'on'], {});
+  assert.equal(on.exitCode, 0);
+  assert.match(on.stdout, /24 hours later/);
+  assert.equal((await read()).taskCleanupEnabled, true);
+  assert.match((await harness.behavior.runCli(['cleanup', 'TEST'], {})).stdout, /task cleanup on/);
+});
+
+test('QA and reviewers are told to keep scratch in their own folder of the worktree and delete it after the verdict', () => {
+  const task = { key: 'TEST-1', title: 'T', description: '' };
+  for (const role of ['qa', 'review1', 'review2', 'security']) {
+    const prompt = workerPrompt({ role, factoryName: 'F', prefix: 'TEST', task, instructions: null, builderThreadId: null });
+    assert.match(prompt, /## Disk space/);
+    assert.match(prompt, /\.factory-tmp\/\$BB_THREAD_ID\//);
+    assert.match(prompt, /Once your verdict is recorded, delete/);
+  }
+  for (const role of ['build', 'plan', 'design']) {
+    assert.doesNotMatch(workerPrompt({ role, factoryName: 'F', prefix: 'TEST', task, instructions: null, builderThreadId: null }), /## Disk space/);
+  }
+});

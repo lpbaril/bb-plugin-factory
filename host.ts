@@ -1,9 +1,9 @@
 // Host worker: runs an allowlisted set of `gh pr` commands and inspects/scaffolds
 // Spec-Driven Development alignment files in the project checkout.
-import { execFile } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { mkdir, readdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, lstatSync, statSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk";
 import { GH_ALLOWED, hostContract, isDisposableBranch, runListArgsAllowed, type RepoInspection } from "./host-contract";
@@ -14,6 +14,79 @@ function git(cwd: string, args: string[], signal?: AbortSignal): Promise<{ code:
       resolvePromise({ code: error === null ? 0 : typeof error.code === "number" ? error.code : 1, stderr: String(stderr) || (error?.message ?? "") });
     });
   });
+}
+
+function gitOut(cwd: string, args: string[], signal?: AbortSignal, timeout = 30_000): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    // No fsmonitor or hooks: a worktree's own config could name a program for git to run.
+    execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { signal, timeout, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
+      resolvePromise({ code: error === null ? 0 : typeof error.code === "number" ? error.code : 1, stdout: String(stdout), stderr: String(stderr) || (error?.message ?? "") });
+    });
+  });
+}
+
+/** bb gives a teardown hook 15 minutes, with stdin closed; so does the factory when it runs one early. */
+const TEARDOWN_TIMEOUT_MS = 15 * 60_000;
+/** Only what a teardown hook needs: none of the daemon's own variables, which can hold secrets. */
+function hookEnvironment(): Record<string, string> {
+  const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
+  for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR"]) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
+function runTeardown(cwd: string, script: string, signal?: AbortSignal): Promise<number> {
+  return new Promise((resolvePromise) => {
+    const child = spawn("bash", [script], { cwd, signal, stdio: ["ignore", "ignore", "ignore"], timeout: TEARDOWN_TIMEOUT_MS, env: hookEnvironment() });
+    child.on("error", () => resolvePromise(127));
+    child.on("close", (code) => resolvePromise(code ?? 1));
+  });
+}
+/**
+ * The project checkout's committed .bb-env-* files (the teardown hook and what it sources next to itself),
+ * copied to a private folder, so an agent's edit to the worktree's copies never runs. Null without a hook.
+ */
+async function committedHooks(projectPath: string, signal?: AbortSignal): Promise<string | null> {
+  const listed = await gitOut(projectPath, ["ls-tree", "--name-only", "HEAD"], signal);
+  if (listed.code !== 0) return null;
+  const names = listed.stdout.split("\n").filter((name) => /^\.bb-env-[A-Za-z0-9._-]+$/.test(name));
+  if (!names.includes(".bb-env-teardown.sh")) return null;
+  const dir = await mkdtemp(join(tmpdir(), "factory-teardown-"));
+  for (const name of names) {
+    const shown = await gitOut(projectPath, ["show", `HEAD:${name}`], signal);
+    if (shown.code !== 0) {
+      await rm(dir, { recursive: true, force: true });
+      return null;
+    }
+    await writeFile(join(dir, name), shown.stdout, { mode: 0o600 });
+  }
+  return dir;
+}
+
+/**
+ * The worktree, if it's a linked worktree of the project's repository and not the project's own
+ * checkout; otherwise why not. Paths are compared after resolving symlinks.
+ */
+async function linkedWorktree(projectPath: string, worktreePath: string, signal?: AbortSignal): Promise<{ path: string } | { error: string }> {
+  for (const path of [projectPath, worktreePath]) {
+    if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) return { error: `${path} isn't an accessible directory` };
+  }
+  const project = await realpath(projectPath);
+  const worktree = await realpath(worktreePath);
+  if (worktree === project) return { error: "that's the project's own checkout" };
+  const top = await gitOut(worktree, ["rev-parse", "--show-toplevel"], signal);
+  if (top.code !== 0 || (await realpath(top.stdout.trim()).catch(() => "")) !== worktree) return { error: `${worktree} isn't the top of a git worktree` };
+  const common = async (cwd: string) => {
+    const result = await gitOut(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal);
+    return result.code === 0 ? realpath(result.stdout.trim()).catch(() => null) : null;
+  };
+  const projectCommon = await common(project);
+  const worktreeCommon = await common(worktree);
+  if (projectCommon === null || worktreeCommon !== projectCommon) return { error: `${worktree} isn't a worktree of ${project}` };
+  const own = await gitOut(worktree, ["rev-parse", "--absolute-git-dir"], signal);
+  if (own.code !== 0 || (await realpath(own.stdout.trim()).catch(() => projectCommon)) === projectCommon) return { error: `${worktree} is a main checkout, not a linked worktree` };
+  return { path: worktree };
 }
 
 /** The daemon's PATH may not include user-level installs such as ~/.local/bin or Homebrew. */
@@ -359,6 +432,29 @@ export default experimental_defineHostEntry({
       // -D, because an Explorer's commits are never merged. git refuses a branch still checked out somewhere.
       const removed = await git(root, ["branch", "-D", branch], ctx.signal);
       return removed.code === 0 ? { deleted: true, missing: false, error: null } : { deleted: false, missing: false, error: removed.stderr.trim().slice(0, 500) };
+    },
+    clear_worktree_caches: async ({ projectPath, worktreePath }, ctx) => {
+      const checked = await linkedWorktree(projectPath, worktreePath, ctx.signal);
+      if ("error" in checked) return { teardown: null, cleaned: false, error: checked.error };
+      // The repository's teardown hook frees what it made outside the worktree; bb runs it again when it
+      // removes the worktree, which is why such hooks are written to run twice. The copy committed on the
+      // project checkout's HEAD runs, from the worktree, and only when the worktree has a hook too: an
+      // agent can edit the worktree's copy on its branch, but not the base branch without a reviewed merge.
+      const hook = join(checked.path, ".bb-env-teardown.sh");
+      let teardown: number | null = null;
+      if (existsSync(hook) && lstatSync(hook).isFile()) {
+        const hooks = await committedHooks(projectPath, ctx.signal);
+        if (hooks !== null) {
+          try {
+            teardown = await runTeardown(checked.path, join(hooks, ".bb-env-teardown.sh"), ctx.signal);
+          } finally {
+            await rm(hooks, { recursive: true, force: true });
+          }
+        }
+      }
+      // -X: only files git ignores (build output, caches, dependencies). Tracked and untracked work stays.
+      const clean = await gitOut(checked.path, ["clean", "-fdX", "--quiet"], ctx.signal, 10 * 60_000);
+      return { teardown, cleaned: clean.code === 0, error: clean.code === 0 ? null : clean.stderr.trim().slice(0, 500) || `git clean exited ${clean.code}` };
     },
     inspect_repo: async ({ projectPath }, ctx) => {
       return inspectRepo(projectPath, ctx.signal);

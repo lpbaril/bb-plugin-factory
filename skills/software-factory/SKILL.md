@@ -228,6 +228,7 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory evidence-contract APP [on\|off]` | Show the evidence contract, or set it (person only). |
 | `bb factory risk APP-12 [--pr N]` | Show the PR's merge-risk summary. The Risk reviewer the factory started for the PR's latest commit records its ratings with `--impact`, `--rollback` and `--errors` (each low, medium or high) and a `-why` line for each. |
 | `bb factory proof APP-12 --sha <commit> (--attachment <id> --caption "..." \| --none --reason "...") [--gotchas "..."]` | The task's latest QA thread: record a screenshot attached to the task, or why there's none. |
+| `bb factory cleanup APP [on\|off]` | Show whether finished tasks' worktrees are cleaned up (caches at Done, worktree a day later), or set it (person only). |
 | `bb factory visual-proof APP [on\|off]` | Show whether QA records screenshots of UI changes, or set it (person only). |
 | `bb factory outcome APP-12 --kind bug\|incident\|revert --note "..." [--pr N]` | The person only: record what happened after the task's PR merged. |
 | `bb factory outcomes APP [on\|off]` | Show whether merged PRs are watched for reverts and post-merge CI failures, or set it (person only). |

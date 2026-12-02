@@ -1402,6 +1402,13 @@ function SettingsDialog({
       change: (next) => ({ kind: "outcomes", enabled: next }),
     },
     {
+      id: "taskCleanup",
+      label: "Clean up finished tasks",
+      note: "When a task is Done or Canceled, its worktrees' caches and build output are deleted. A day later its agent threads there are archived, so bb removes the worktrees. A worktree with your own thread in it is left alone.",
+      checked: factory.taskCleanupEnabled,
+      change: (next) => ({ kind: "taskCleanup", enabled: next }),
+    },
+    {
       id: "reviewsPaused",
       label: "Automatic PR actions",
       note: "When off, the factory stops starting reviewers and marking PRs ready; assignments and verdict recording still work.",

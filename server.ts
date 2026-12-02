@@ -1371,6 +1371,15 @@ const holdoutSetSchema = z.object({
 });
 export type HoldoutSet = z.infer<typeof holdoutSetSchema>;
 
+const taskCleanupSchema = z.object({
+  doneAt: z.string(),
+  cachesClearedAt: z.string().nullable().default(null),
+  archivedAt: z.string().nullable().default(null),
+});
+export type TaskCleanup = z.infer<typeof taskCleanupSchema>;
+/** How long a finished task's worktrees are kept, for a look at what was built, before they're removed. */
+export const TASK_WORKTREE_GRACE_MS = 24 * 60 * 60_000;
+
 const factorySchema = z.object({
   /** The tracker prefix, which is also the factory's id. */
   prefix: z.string(),
@@ -1440,6 +1449,14 @@ const factorySchema = z.object({
   visualProofEnabled: z.boolean().default(false),
   /** QA's screenshots per task, as task attachments, and any reason it couldn't take them. Per task, since QA often runs before the PR. */
   visualProofs: z.record(z.string(), visualProofSchema).default({}),
+  /**
+   * Cleanup of finished tasks: on for new factories, and a person's choice for existing ones. When a task
+   * is Done or Canceled, its worktrees' caches are cleared; a day later its agents' threads on them are
+   * archived, so bb removes the worktrees.
+   */
+  taskCleanupEnabled: z.boolean().default(false),
+  /** Per finished task: when the factory first saw it finished, and which cleanup steps are done. */
+  taskCleanups: z.record(z.string(), taskCleanupSchema).default({}),
   /** A Planner's or Explorer's advice to close a task, which only the person can act on. */
   closeAdvice: z.record(z.string(), z.object({ role: z.enum(["plan", "explore"]), threadId: z.string(), commentId: z.string(), at: z.string() })).default({}),
   /** Each time a Builder stopped and reported instead of working around a rule, a check or a criterion. */
@@ -1505,7 +1522,7 @@ const boardTaskSchema = z.object({
 export type BoardTask = z.infer<typeof boardTaskSchema>;
 
 // Holdout scenarios are left out: a summary reaches the page and `bb factory list --json`, which any agent can run.
-const factorySummarySchema = factorySchema.omit({ agents: true, prs: true, holdouts: true, visualProofs: true }).extend({
+const factorySummarySchema = factorySchema.omit({ agents: true, prs: true, holdouts: true, visualProofs: true, taskCleanups: true }).extend({
   bbProjectName: z.string(),
   /** Automatic PR actions paused (the `pr-watch-paused:` KV), which lives outside the factory record. */
   reviewsPaused: z.boolean(),
@@ -1935,6 +1952,7 @@ export const rpcContract = defineRpcContract({
         z.object({ kind: z.literal("riskSummary"), enabled: z.boolean() }),
         z.object({ kind: z.literal("outcomes"), enabled: z.boolean() }),
         z.object({ kind: z.literal("visualProof"), enabled: z.boolean() }),
+        z.object({ kind: z.literal("taskCleanup"), enabled: z.boolean() }),
         z.object({ kind: z.literal("mergePolicy"), policy: z.enum(MERGE_POLICIES) }),
         z.object({ kind: z.literal("reviewsPaused"), paused: z.boolean() }),
       ]),
@@ -1944,7 +1962,7 @@ export const rpcContract = defineRpcContract({
 });
 
 export type FactoryOptionChange =
-  | { kind: "tracks" | "designReview" | "evidenceContract" | "holdouts" | "riskSummary" | "outcomes" | "visualProof"; enabled: boolean }
+  | { kind: "tracks" | "designReview" | "evidenceContract" | "holdouts" | "riskSummary" | "outcomes" | "visualProof" | "taskCleanup"; enabled: boolean }
   | { kind: "mergePolicy"; policy: (typeof MERGE_POLICIES)[number] }
   | { kind: "reviewsPaused"; paused: boolean };
 /**
@@ -2803,6 +2821,8 @@ export default async function plugin(bb: BbPluginApi) {
       outcomesEnabled: true,
       visualProofEnabled: true,
       visualProofs: {},
+      taskCleanupEnabled: true,
+      taskCleanups: {},
       leadThreadId: null,
       agents: [],
       createdAt: new Date().toISOString(),
@@ -6975,6 +6995,150 @@ ${findings}`;
     },
   });
 
+  // ----- Cleaning up after finished tasks -----
+
+  /** Ends the wait between cleanup passes, so turning cleanup on starts one now. */
+  let endCleanupWait: (() => void) | null = null;
+  let cleanupWakeRequested = false;
+  function wakeCleanupWatch(): void {
+    if (endCleanupWait !== null) endCleanupWait();
+    else cleanupWakeRequested = true;
+  }
+  /** Logged once per worktree or task: the watch retries every pass. */
+  const cleanupWarned = new Set<string>();
+  function warnCleanupOnce(key: string, message: string): void {
+    if (cleanupWarned.has(key)) return;
+    cleanupWarned.add(key);
+    bb.log.warn(message);
+  }
+  type ListedThread = { id: string; status: string; archivedAt: number | null; deletedAt: number | null; environmentId: string | null; environmentIsWorktree: boolean | null; environmentPath: string | null; environmentHostId: string | null; environmentWorkspaceDisplayKind: string };
+  /**
+   * For each finished task (Done or Canceled), clear the caches of the worktrees its agents ran in, then,
+   * once the task has been finished for TASK_WORKTREE_GRACE_MS, archive those agents' threads so bb
+   * removes the worktrees (running the repository's teardown hook, and deleting each branch only when
+   * its commits are safe). Only bb-managed worktrees whose every unarchived thread is one of the task's
+   * own finished agents are touched: a worktree with your own thread, another task's agent, or a turn
+   * still running is left for a later pass. A task moved back out of Done is forgotten.
+   */
+  async function cleanUpFinishedTasks(prefix: string, now = Date.now()): Promise<void> {
+    const factory = await findFactory(prefix);
+    if (!factory.taskCleanupEnabled || factory.archivedAt !== null) return;
+    const tasks = await listTasks(factory);
+    const finished = new Set(tasks.filter((task) => task.status === "done" || task.status === "canceled").map((task) => task.key));
+    const reopened = new Set(tasks.filter((task) => !finished.has(task.key)).map((task) => task.key));
+    const stamp = new Date(now).toISOString();
+    const records = await mutateFactory(prefix, (current) => {
+      for (const key of Object.keys(current.taskCleanups)) if (reopened.has(key)) delete current.taskCleanups[key];
+      for (const key of finished) {
+        if (current.taskCleanups[key] === undefined && current.agents.some((agent) => agent.taskKey === key)) {
+          current.taskCleanups[key] = { doneAt: stamp, cachesClearedAt: null, archivedAt: null };
+        }
+      }
+      return { ...current.taskCleanups };
+    });
+    const { hostId, projectPath } = await projectHost(factory);
+    for (const [taskKey, record] of Object.entries(records)) {
+      if (record.archivedAt !== null) continue;
+      const own = new Set(factory.agents.filter((agent) => agent.taskKey === taskKey).map((agent) => agent.threadId));
+      let listed: ListedThread[];
+      try {
+        listed = own.size === 0 ? [] : ((await bb.sdk.threads.list({ projectId: factory.bbProjectId, threadIds: [...own], includeHidden: true, limit: 500 })) as ListedThread[]);
+      } catch (error) {
+        warnCleanupOnce(`list:${prefix}:${taskKey}`, `cleanup of ${taskKey}: could not list its threads: ${String(error)}`);
+        continue;
+      }
+      const environments = new Map<string, ListedThread>();
+      for (const thread of listed) {
+        if (thread.archivedAt !== null || thread.deletedAt !== null || thread.environmentId === null) continue;
+        if (thread.environmentIsWorktree !== true || thread.environmentWorkspaceDisplayKind !== "managed-worktree" || thread.environmentPath === null) continue;
+        environments.set(thread.environmentId, thread);
+      }
+      const graceOver = now - Date.parse(record.doneAt) >= TASK_WORKTREE_GRACE_MS;
+      let allCleared = true;
+      let allArchived = true;
+      for (const [environmentId, sample] of environments) {
+        let onEnvironment: ListedThread[];
+        try {
+          onEnvironment = (await bb.sdk.threads.list({ projectId: factory.bbProjectId, environmentId, includeHidden: true, limit: 500 })) as ListedThread[];
+        } catch (error) {
+          warnCleanupOnce(`env:${environmentId}`, `cleanup of ${taskKey}: could not list the threads of ${sample.environmentPath}: ${String(error)}`);
+          allCleared = allArchived = false;
+          continue;
+        }
+        const unarchived = onEnvironment.filter((thread) => thread.archivedAt === null && thread.deletedAt === null);
+        const foreign = unarchived.filter((thread) => !own.has(thread.id));
+        if (foreign.length > 0) {
+          warnCleanupOnce(`foreign:${environmentId}`, `cleanup of ${taskKey}: left ${sample.environmentPath} alone, since ${foreign.map((thread) => thread.id).join(", ")} also use${foreign.length === 1 ? "s" : ""} it`);
+          allCleared = allArchived = false;
+          continue;
+        }
+        if (unarchived.some((thread) => thread.status !== "idle" && thread.status !== "error")) {
+          allCleared = allArchived = false;
+          continue;
+        }
+        if (record.cachesClearedAt === null) {
+          if (projectPath === null || (sample.environmentHostId !== null && sample.environmentHostId !== hostId)) {
+            warnCleanupOnce(`host:${environmentId}`, `cleanup of ${taskKey}: ${sample.environmentPath} isn't on the project's machine; its caches are left to its teardown`);
+          } else {
+            try {
+              const result = await host.call("clear_worktree_caches", { projectPath, worktreePath: sample.environmentPath! }, { hostId, timeoutMs: 30 * 60_000 });
+              if (result.error !== null) throw new Error(result.error);
+              if (result.teardown !== null && result.teardown !== 0) bb.log.warn(`cleanup of ${taskKey}: the teardown hook in ${sample.environmentPath} exited ${result.teardown}`);
+            } catch (error) {
+              warnCleanupOnce(`caches:${environmentId}`, `cleanup of ${taskKey}: could not clear the caches of ${sample.environmentPath}: ${String(error)}`);
+              allCleared = allArchived = false;
+              continue;
+            }
+          }
+        }
+        if (!graceOver) {
+          allArchived = false;
+          continue;
+        }
+        try {
+          // bb removes a worktree once every thread on it is archived.
+          for (const thread of unarchived) await bb.sdk.threads.archive({ threadId: thread.id });
+        } catch (error) {
+          warnCleanupOnce(`archive:${environmentId}`, `cleanup of ${taskKey}: could not archive the threads of ${sample.environmentPath}: ${String(error)}`);
+          allArchived = false;
+        }
+      }
+      if ((allCleared && record.cachesClearedAt === null) || (allArchived && graceOver)) {
+        await mutateFactory(prefix, (current) => {
+          const target = current.taskCleanups[taskKey];
+          if (target === undefined) return;
+          if (allCleared && target.cachesClearedAt === null) target.cachesClearedAt = stamp;
+          if (allArchived && graceOver && allCleared) target.archivedAt = stamp;
+        });
+      }
+    }
+  }
+  const CLEANUP_POLL_MS = 10 * 60_000;
+  bb.background.service("cleanup-watch", {
+    async start(signal) {
+      while (!signal.aborted) {
+        cleanupWakeRequested = false;
+        for (const factory of await listFactories().catch(() => [])) {
+          if (factory.archivedAt !== null || !factory.taskCleanupEnabled) continue;
+          await cleanUpFinishedTasks(factory.prefix).catch((error: unknown) => bb.log.warn(`cleanup watch failed for ${factory.prefix}: ${String(error)}`));
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            endCleanupWait = null;
+            resolve();
+          }, CLEANUP_POLL_MS);
+          endCleanupWait = () => {
+            endCleanupWait = null;
+            clearTimeout(timer);
+            resolve();
+          };
+          if (signal.aborted || cleanupWakeRequested) endCleanupWait();
+          else signal.addEventListener("abort", () => endCleanupWait?.(), { once: true });
+        });
+      }
+    },
+  });
+
   // ----- Keeping the Lead's context small -----
 
   /** The Lead's context as bb measures it, or null when bb can't say. */
@@ -7570,6 +7734,10 @@ ${findings}`;
             if (factory.visualProofEnabled === change.enabled) break;
             await mutateFactory(factory.prefix, (current) => { current.visualProofEnabled = change.enabled; });
             await withdrawCardForProof(factory.prefix);
+            break;
+          case "taskCleanup":
+            await mutateFactory(factory.prefix, (current) => { current.taskCleanupEnabled = change.enabled; });
+            if (change.enabled) wakeCleanupWatch();
             break;
           case "outcomes":
             await mutateFactory(factory.prefix, (current) => { current.outcomesEnabled = change.enabled; });
@@ -8350,6 +8518,31 @@ ${findings}`;
               gotchas: input.options.gotchas ?? null,
             });
             return { exitCode: 0, stdout };
+          },
+        }),
+        cleanup: cliCommand({
+          summary: "Show or set whether finished tasks' worktrees are cleaned up: caches cleared at Done, worktrees removed a day later (setting it is for the person only)",
+          positionals: [
+            { name: "factory", description: "Factory prefix", required: true },
+            { name: "state", description: "on or off; omit to show it" },
+          ],
+          async run(input, ctx) {
+            const factory = await findFactory(input.positionals.factory);
+            const requested = input.positionals.state;
+            if (requested === undefined) {
+              const records = Object.values(factory.taskCleanups);
+              const waiting = records.filter((record) => record.archivedAt === null).length;
+              return { exitCode: 0, stdout: `${factory.prefix}: task cleanup ${factory.taskCleanupEnabled ? "on" : "off"}${records.length > 0 ? ` (${records.length - waiting} finished task${records.length - waiting === 1 ? "" : "s"} cleaned up, ${waiting} waiting)` : ""}` };
+            }
+            if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "task_cleanup_input" });
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "task_cleanup_person_only" });
+            if (factory.taskCleanupEnabled === (requested === "on")) return { exitCode: 0, stdout: `${factory.prefix}: task cleanup is already ${requested}.` };
+            await mutateFactory(factory.prefix, (current) => { current.taskCleanupEnabled = requested === "on"; });
+            if (requested === "on") wakeCleanupWatch();
+            bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
+            return { exitCode: 0, stdout: requested === "on"
+              ? `${factory.prefix}: task cleanup on. When a task is Done or Canceled, the factory clears its worktrees' caches (the repository's .bb-env-teardown.sh, then the files git ignores); 24 hours later it archives the task's agent threads there, so bb removes the worktrees. Tasks already finished count from now. A worktree with your own thread, or a turn still running, is left alone.`
+              : `${factory.prefix}: task cleanup off. Finished tasks' worktrees and caches stay until you remove them.` };
           },
         }),
         "visual-proof": cliCommand({

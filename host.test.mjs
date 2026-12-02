@@ -110,3 +110,43 @@ test('gh run list is allowed only for one commit\'s runs, as JSON with named fie
   const other = await hostEntry.handlers.gh({ args: ['run', 'rerun', '123'], stdin: null }, { signal: new AbortController().signal });
   assert.equal(other.code, 126);
 });
+
+test('clearing a finished worktree runs the committed teardown hook and deletes only ignored files, and never the project checkout', async t => {
+  const dir = await repo(t);
+  const outside = await mkdtemp(join(tmpdir(), 'factory-cache-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.email=t@example.org', '-c', 'user.name=T', ...args], { cwd, encoding: 'utf8' });
+  await writeFile(join(dir, '.gitignore'), 'build/\n');
+  // As LCS's does: the hook sources a helper next to itself.
+  await writeFile(join(dir, '.bb-env-common.sh'), `cache="${join(outside, 'cache')}"\n`);
+  await writeFile(join(dir, '.bb-env-teardown.sh'), `source "$(dirname -- "\${BASH_SOURCE[0]}")/.bb-env-common.sh"\nrm -f "$cache"\nprintf '%s' "$FACTORY_TEST_SECRET" > "${join(outside, 'env')}"\n`);
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'start');
+  const worktree = join(dir, '..', `${dir.split('/').pop()}-wt`);
+  t.after(() => rm(worktree, { recursive: true, force: true }));
+  git(dir, 'worktree', 'add', '-q', worktree);
+  execFileSync('mkdir', ['-p', join(worktree, 'build'), join(dir, 'build')]);
+  await writeFile(join(worktree, 'build', 'out.o'), 'x');
+  await writeFile(join(dir, 'build', 'out.o'), 'x');
+  await writeFile(join(worktree, 'notes.txt'), 'untracked work');
+  await writeFile(join(outside, 'cache'), 'x');
+  // An agent's edit on the task's branch never runs.
+  await writeFile(join(worktree, '.bb-env-teardown.sh'), `touch "${join(outside, 'edited-hook-ran')}"\n`);
+  await writeFile(join(worktree, '.bb-env-common.sh'), `touch "${join(outside, 'edited-helper-ran')}"\n`);
+  process.env.FACTORY_TEST_SECRET = 'secret';
+  t.after(() => { delete process.env.FACTORY_TEST_SECRET; });
+  const clear = (worktreePath) => hostEntry.handlers.clear_worktree_caches({ projectPath: dir, worktreePath }, { signal: new AbortController().signal });
+  assert.deepEqual(await clear(worktree), { teardown: 0, cleaned: true, error: null });
+  await assert.rejects(readFile(join(worktree, 'build', 'out.o')), 'ignored build output goes');
+  await assert.rejects(readFile(join(outside, 'cache')), 'the hook freed its cache outside the worktree');
+  await assert.rejects(readFile(join(outside, 'edited-hook-ran')), 'only the committed hook runs');
+  await assert.rejects(readFile(join(outside, 'edited-helper-ran')), 'and only the committed helper');
+  assert.equal(await readFile(join(outside, 'env'), 'utf8'), '', 'the daemon\'s own variables don\'t reach the hook');
+  assert.equal(await readFile(join(worktree, 'notes.txt'), 'utf8'), 'untracked work', 'work git doesn\'t ignore stays');
+  const refused = await clear(dir);
+  assert.equal(refused.cleaned, false);
+  assert.match(refused.error, /project's own checkout/);
+  assert.equal(await readFile(join(dir, 'build', 'out.o'), 'utf8'), 'x', 'the project checkout is never cleaned');
+  const other = await repo(t);
+  assert.match((await hostEntry.handlers.clear_worktree_caches({ projectPath: other, worktreePath: worktree }, { signal: new AbortController().signal })).error, /isn't a worktree of/);
+});
