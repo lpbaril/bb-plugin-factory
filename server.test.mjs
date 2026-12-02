@@ -2332,6 +2332,23 @@ test('each reviewer thread has its own coverage file, and every instruction incl
   assert.doesNotMatch(reReviewMessage({ role: 'shadow', taskKey: 'T-1', prNumber: 7, sha: 'abc1234', findings: null, evidenceContract: true }), /--coverage/);
 });
 
+test('PR reviewers read CI results instead of rerunning suites, and keep their runs short', () => {
+  const brief = (role, evidenceContract = true) => workerPrompt({ role, evidenceContract, factoryName: 'F', prefix: 'T', task: { key: 'T-1', title: 't', description: 'd' }, instructions: null, builderThreadId: null, pr: { number: 7, url: 'u' } });
+  for (const role of ['review1', 'review2', 'security', 'shadow']) {
+    for (const contract of [true, false]) {
+      const text = brief(role, contract);
+      assert.match(text, /gh pr checks 7/, `${role}: the numbered step reads the checks`);
+      assert.match(text, /Don't rerun what CI and QA already run/, role);
+      assert.match(text, /Never the whole suite, a full build, a container image or a dev server/, role);
+      assert.match(text, /Don't start a command you'd have to poll in the background/, role);
+      assert.match(text, /Reproduce the one failing test locally in a loop instead/, role);
+    }
+    if (role !== 'shadow') assert.match(brief(role), /a CI check that passed on the PR's head commit is fresh evidence that its tests pass/, `${role}: the evidence contract agrees`);
+  }
+  for (const role of ['review1', 'review2', 'security']) assert.match(workerReminder({ role, taskKey: 'T-1', factoryName: 'F', prefix: 'T' }), /Trust passing CI checks on the head commit/, role);
+  for (const role of ['qa', 'build']) assert.doesNotMatch(brief(role), /Don't rerun what CI and QA already run/, `${role} still runs the suites`);
+});
+
 test('only the latest QA thread can record a verdict', async t => {
   const second = { ...qaAgent, threadId: 'thr_qa2' };
   const { bb, harness } = await contractFixture(t, { initial: { agents: [builderAgent, qaAgent, second, leadAgent] } });
