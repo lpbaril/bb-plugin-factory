@@ -68,15 +68,19 @@ async function committedHooks(projectPath: string, signal?: AbortSignal): Promis
  * The worktree, if it's a linked worktree of the project's repository and not the project's own
  * checkout; otherwise why not. Paths are compared after resolving symlinks.
  */
-async function linkedWorktree(projectPath: string, worktreePath: string, signal?: AbortSignal): Promise<{ path: string } | { error: string }> {
-  for (const path of [projectPath, worktreePath]) {
-    if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) return { error: `${path} isn't an accessible directory` };
-  }
+async function linkedWorktree(projectPath: string, worktreePath: string, signal?: AbortSignal): Promise<{ path: string } | { error: string; gone?: true }> {
+  if (!isAbsolute(projectPath) || !existsSync(projectPath) || !statSync(projectPath).isDirectory()) return { error: `${projectPath} isn't an accessible directory` };
+  if (!isAbsolute(worktreePath)) return { error: `${worktreePath} isn't an absolute path` };
+  // Already removed from disk, which bb still lists until it removes the environment: nothing to clear.
+  if (!existsSync(worktreePath)) return { error: `${worktreePath} no longer exists`, gone: true };
+  if (!statSync(worktreePath).isDirectory()) return { error: `${worktreePath} isn't a directory` };
   const project = await realpath(projectPath);
   const worktree = await realpath(worktreePath);
   if (worktree === project) return { error: "that's the project's own checkout" };
   const top = await gitOut(worktree, ["rev-parse", "--show-toplevel"], signal);
-  if (top.code !== 0 || (await realpath(top.stdout.trim()).catch(() => "")) !== worktree) return { error: `${worktree} isn't the top of a git worktree` };
+  // A folder left behind with no git worktree in it: nothing git could clean, and no hook to run for it.
+  if (top.code !== 0) return { error: `${worktree} is no longer a git worktree`, gone: true };
+  if ((await realpath(top.stdout.trim()).catch(() => "")) !== worktree) return { error: `${worktree} isn't the top of a git worktree` };
   const common = async (cwd: string) => {
     const result = await gitOut(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal);
     return result.code === 0 ? realpath(result.stdout.trim()).catch(() => null) : null;
@@ -435,7 +439,7 @@ export default experimental_defineHostEntry({
     },
     clear_worktree_caches: async ({ projectPath, worktreePath }, ctx) => {
       const checked = await linkedWorktree(projectPath, worktreePath, ctx.signal);
-      if ("error" in checked) return { teardown: null, cleaned: false, error: checked.error };
+      if ("error" in checked) return { teardown: null, cleaned: false, gone: checked.gone === true, error: checked.error };
       // The repository's teardown hook frees what it made outside the worktree; bb runs it again when it
       // removes the worktree, which is why such hooks are written to run twice. The copy committed on the
       // project checkout's HEAD runs, from the worktree, and only when the worktree has a hook too: an
@@ -454,7 +458,7 @@ export default experimental_defineHostEntry({
       }
       // -X: only files git ignores (build output, caches, dependencies). Tracked and untracked work stays.
       const clean = await gitOut(checked.path, ["clean", "-fdX", "--quiet"], ctx.signal, 10 * 60_000);
-      return { teardown, cleaned: clean.code === 0, error: clean.code === 0 ? null : clean.stderr.trim().slice(0, 500) || `git clean exited ${clean.code}` };
+      return { teardown, cleaned: clean.code === 0, gone: false, error: clean.code === 0 ? null : clean.stderr.trim().slice(0, 500) || `git clean exited ${clean.code}` };
     },
     inspect_repo: async ({ projectPath }, ctx) => {
       return inspectRepo(projectPath, ctx.signal);

@@ -7846,7 +7846,7 @@ test('the same gotchas reach the Lead once per task', async t => {
 
 // ----- Cleanup of finished tasks -----
 
-async function cleanupFixture(t, { initial = {}, tasks, threads, clearFails = false } = {}) {
+async function cleanupFixture(t, { initial = {}, tasks, threads, clearFails = false, gone = false } = {}) {
   const hostCalls = [];
   const archived = [];
   const listed = (thread) => ({ archivedAt: null, deletedAt: null, environmentIsWorktree: true, environmentWorkspaceDisplayKind: 'managed-worktree', environmentHostId: 'host_test', status: 'idle', ...thread, environmentPath: thread.environmentId === null ? null : `/wt/${thread.environmentId}` });
@@ -7863,7 +7863,7 @@ async function cleanupFixture(t, { initial = {}, tasks, threads, clearFails = fa
   }, {
     projectPath: '/repo/test',
     hostRpc: async ({ method, input }) => {
-      if (method === 'clear_worktree_caches') { hostCalls.push(input); return clearFails ? { teardown: null, cleaned: false, error: 'not a worktree' } : { teardown: 0, cleaned: true, error: null }; }
+      if (method === 'clear_worktree_caches') { hostCalls.push(input); return gone ? { teardown: null, cleaned: false, gone: true, error: 'no longer exists' } : clearFails ? { teardown: null, cleaned: false, gone: false, error: 'not a worktree' } : { teardown: 0, cleaned: true, gone: false, error: null }; }
       return { code: 0, stdout: '[]', stderr: '' };
     },
     tasksRpc: async ({ method }) => {
@@ -7984,4 +7984,19 @@ test('QA and reviewers are told to keep scratch in their own folder of the workt
   for (const role of ['build', 'plan', 'design']) {
     assert.doesNotMatch(workerPrompt({ role, factoryName: 'F', prefix: 'TEST', task, instructions: null, builderThreadId: null }), /## Disk space/);
   }
+});
+
+test('a worktree already gone from disk has nothing to clear, and is still handed to bb after the grace period', async t => {
+  const dayAgo = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  const { hostCalls, archived, pass, read } = await cleanupFixture(t, {
+    initial: { taskCleanups: { 'TEST-1': { doneAt: dayAgo, cachesClearedAt: null, archivedAt: null } } },
+    tasks: [['TEST-1', 'done'], ['TEST-2', 'in_progress']],
+    threads: builderAndQa,
+    gone: true,
+  });
+  await pass();
+  assert.equal(hostCalls.length, 1);
+  assert.deepEqual(archived.sort(), ['thr_b1', 'thr_q1']);
+  const record = (await read()).taskCleanups['TEST-1'];
+  assert.ok(record.cachesClearedAt !== null && record.archivedAt !== null);
 });

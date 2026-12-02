@@ -7082,7 +7082,8 @@ ${findings}`;
           } else {
             try {
               const result = await host.call("clear_worktree_caches", { projectPath, worktreePath: sample.environmentPath! }, { hostId, timeoutMs: 30 * 60_000 });
-              if (result.error !== null) throw new Error(result.error);
+              // A worktree already gone from disk has no caches left; bb still removes its record once archived.
+              if (result.error !== null && !result.gone) throw new Error(result.error);
               if (result.teardown !== null && result.teardown !== 0) bb.log.warn(`cleanup of ${taskKey}: the teardown hook in ${sample.environmentPath} exited ${result.teardown}`);
             } catch (error) {
               warnCleanupOnce(`caches:${environmentId}`, `cleanup of ${taskKey}: could not clear the caches of ${sample.environmentPath}: ${String(error)}`);
