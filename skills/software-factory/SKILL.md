@@ -94,8 +94,9 @@ commit and needs the PR to be open. A pass carries through later commits, and th
 and PR comment say which commit it covers and how many came after. A QA result belongs to one PR, and `--pr` says which if a task
 has several open. An approval must
 pass `--coverage` with one line per file not yet accounted for: `reviewed <path>` or
-`skipped <path> -- <reason>`. A blocking finding needs a concrete failing case, and other concerns
-go under "Design notes (not blocking)". Every report ends with "Not checked:". After 3 rounds of
+`skipped <path> -- <reason>`. A blocking finding needs a concrete failing case, proven with a narrow
+run when one exists (a failing test or a repro script under `.factory-tmp/`) or labeled "traced, not
+run"; one root cause is one finding, and other concerns go under "Design notes (not blocking)". Every report ends with "Not checked:". After 3 rounds of
 requested changes the Lead involves the Planner, and after 5 it brings the PR to the person.
 If a PR the factory marked ready stops qualifying, the factory puts it back to draft and marks it
 ready again once that's resolved. Don't merge a draft or mark it ready by hand to get around this.
@@ -155,16 +156,16 @@ records outcomes, with `bb factory outcome APP-12 --kind bug|incident|revert --n
 
 ## Recurring review findings
 
-Reviewers (not the shadow): when a repository rule would have prevented a blocking
+Reviewers (not the shadow): when a check (type, lint rule, test) or a repository rule would have prevented a blocking
 finding, and it is not a one-off bug, check `bb factory lessons APP`. If one matches,
 run `bb factory lesson APP-12 --same-as <id>`; otherwise run
 `bb factory lesson APP-12 --rule "<one imperative sentence>"`. If `AGENTS.md` or the
 Constitution already states the rule, cite it in the finding instead.
 
 On a second task, the factory sends the Lead one `[factory]` message. The Lead creates
-one task and assigns the Planner, who checks the rule against the cited PRs and names
-the document and wording. A Builder makes the docs-only PR and the person decides
-whether to merge. Never add the rule directly or hold the current PR for it.
+one task and assigns the Planner, who checks the rule against the cited PRs and picks
+how to enforce it: a check where one can express it, otherwise the document and wording.
+A Builder makes the PR and the person decides whether to merge. Never add the rule directly or hold the current PR for it.
 
 ## Run ledger and nightly check
 

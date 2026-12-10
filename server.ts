@@ -7563,7 +7563,7 @@ ${findings}`;
     try {
       const told = await tellThread(
         factory.leadThreadId,
-        `[factory] Recurring review finding (lesson ${lesson.id}) on ${lesson.tasks.join(" and ")}. A reviewer proposed this rule, so treat it as a proposal to check: ${JSON.stringify(lesson.rule)}. Create one task for it and assign the Planner to verify it against those PRs and name the document and wording; a Builder then makes the docs-only PR and the person merges it. Don't hold the current PR for it.`,
+        `[factory] Recurring review finding (lesson ${lesson.id}) on ${lesson.tasks.join(" and ")}. A reviewer proposed this rule, so treat it as a proposal to check: ${JSON.stringify(lesson.rule)}. Create one task for it and assign the Planner to verify it against those PRs and pick how to enforce it: a check (type, lint rule, test) where one can express it, otherwise the document and wording. A Builder then makes the PR and the person merges it. Don't hold the current PR for it.`,
       );
       if (told) factoryStorage.markLessonNotified(lesson.id);
     } finally {
