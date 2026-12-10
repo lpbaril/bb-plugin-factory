@@ -485,8 +485,11 @@ keep working as before until you turn it on, from outside an agent thread:
   against the PR's latest file list, and a file stays covered after later commits change it, so
   treat it as an account of what was looked at, not proof. If GitHub lists fewer files than the PR
   has, the approval still goes through, and the task notes how many weren't checked.
-- **Findings.** A blocking finding needs a concrete failing case. Other concerns go under "Design
-  notes (not blocking)" in the reviewer's PR comment.
+- **Findings.** A blocking finding needs a concrete failing case. A finding about behavior is
+  proven with a narrow run when one exists (a failing test, or a repro script under `.factory-tmp/`,
+  with its command and output); otherwise it is traced at file:line and labeled "traced, not run".
+  One root cause is one finding. Other concerns, including risks that matter only after a future
+  change, go under "Design notes (not blocking)" in the reviewer's PR comment.
 - **Shortcuts.** Builders mark a deliberate shortcut with `shortcut: <the limit>, <when to
   upgrade>`, reviewers treat it as a decision, and `git grep "shortcut:"` lists them.
 - **Fix loops.** After 3 rounds of requested changes, the Lead is told to involve the Planner.
@@ -558,16 +561,17 @@ that gave them, so you can compare reviewers on real results.
 
 ## Recurring review findings
 
-When a reviewer blocks on something a repository rule would have prevented, it
+When a reviewer blocks on something a check or a repository rule would have prevented, it
 records a lesson with `bb factory lesson APP-12 --rule "..."`, or `--same-as <id>`
 if `bb factory lessons APP` already lists it. Only that task's Reviewer 1, Reviewer 2
 or Security thread can do this.
 
 When the same lesson appears on a second task, the factory tells the Lead once. The
 Lead creates a task and assigns the Planner, who checks the rule against the cited
-PRs and names the document and wording. A Builder makes the docs-only PR, which goes
-through normal review, and you decide whether to merge it. The rule never reaches
-the repository without that PR.
+PRs and picks the strongest way to enforce it: a type, lint rule, test or CI check where
+one can express it, and wording in `AGENTS.md` or the Constitution only when none can. A
+Builder makes the PR, which goes through normal review, and you decide whether to merge
+it. The rule never reaches the repository without that PR.
 
 ## Nightly check
 

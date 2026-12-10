@@ -625,6 +625,7 @@ test('a lesson reaches the Lead once, when a second task repeats it', async t =>
   assert.equal(messages.length, 1);
   assert.equal(messages[0].threadId, 'thr_lead');
   assert.match(messages[0].input[0].text, /Recurring review finding.*TEST-1 and TEST-2.*assign the Planner/s);
+  assert.match(messages[0].input[0].text, /a check \(type, lint rule, test\) where one can express it/);
   assert.ok(messages[0].input[0].text.includes(JSON.stringify(RULE)));
 
   await harness.behavior.runCli(['lesson', 'TEST-2', '--same-as', id], { threadId: 'thr_r2' });
@@ -2288,7 +2289,13 @@ test('role prompts carry the contract only when it is on, and standing rules sta
     assert.match(brief(role, true), /Design notes \(not blocking\)/);
     assert.match(brief(role, true), /--coverage/);
     assert.match(brief(role, true), /No concrete case, no finding/);
+    assert.match(brief(role, true), /traced, not run/);
+    assert.match(brief(role, true), /One root cause is one finding/);
+    assert.match(brief(role, true), /If a check \(a type, lint rule or test\) or a repository rule/);
   }
+  assert.doesNotMatch(brief('shadow', true), /traced, not run/);
+  assert.match(brief('build', true), /Every changed line should trace to the task/);
+  assert.match(brief('plan', true), /a type, a lint rule, a test or a CI check first/);
   assert.match(brief('build', true), /shortcut: <the limit>/);
   assert.match(brief('qa', true), /bb factory qa T-1 --verdict pass\|fail/);
   assert.doesNotMatch(brief('shadow', true), /--coverage/);
