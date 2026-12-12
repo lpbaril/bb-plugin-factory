@@ -105,9 +105,10 @@ export const hostContract = defineRpcContract({
     }),
     /**
      * teardown: the repository's .bb-env-teardown.sh exit code, or null when it has none. cleaned:
-     * git removed the worktree's ignored files. error: why nothing was done, or what failed.
+     * git removed the worktree's ignored files. gone: the worktree is no longer on disk, or no longer a git
+     * worktree, so there was nothing to clear. error: why nothing was done, or what failed.
      */
-    output: z.object({ teardown: z.number().nullable(), cleaned: z.boolean(), error: z.string().nullable() }),
+    output: z.object({ teardown: z.number().nullable(), cleaned: z.boolean(), gone: z.boolean().default(false), error: z.string().nullable() }),
   },
   inspect_repo: {
     input: z.object({
