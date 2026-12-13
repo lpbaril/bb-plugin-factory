@@ -11,11 +11,10 @@ for the `bb factory` commands agents use.
 
 ## Install
 
-From bb's plugin marketplace, search for **Software Factory**. Or install
-from Git:
+Install this fork from Git:
 
 ```sh
-bb plugin install git:https://github.com/lpbaril/bb-plugin-factory.git
+bb plugin install git:https://github.com/bigweeble/bb-plugin-factory.git@master
 ```
 
 Then open **Factory** in the left navigation rail, choose **New factory**, pick
@@ -62,6 +61,7 @@ Settings → Plugins → Factory, or `bb plugin config factory`:
     previews, and `--apply` applies the ticked seats, or only those named with
     `--seats review1,plan`. Applying is refused from an agent thread, and when
     the roster or the providers changed since the preview.
+- **Maximum concurrent builders** tells each factory Lead how many Builders it may run at once. The default is 3. Choose any positive whole number. New and resumed Lead sessions receive the current value.
 - **Agent permissions**: `auto` (default) asks you before commands outside the
   sandbox. `full` removes all approvals.
 - **Review factory pull requests automatically**, and the changed-line threshold
