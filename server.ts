@@ -68,6 +68,7 @@ import {
   type HoldoutResult,
   type HoldoutScenario,
   EXPLORE_TIMEBOX_MINUTES,
+  DEFAULT_MAX_BUILDERS,
   MAX_EXPLORE_CANDIDATES,
   MERGE_POLICIES,
   TASK_KINDS,
@@ -2142,6 +2143,13 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     // Declared only until the old values are copied; see LEGACY_AGENT_SETTINGS.
     ...((agentsMigrated ? {} : LEGACY_AGENT_SETTINGS) as Record<never, never>),
+    maxBuilders: {
+      type: "number",
+      label: "Maximum concurrent builders",
+      description: "How many Builder threads each factory Lead may run at once.",
+      experimental_schema: z.number().int().positive(),
+      default: DEFAULT_MAX_BUILDERS,
+    },
     agentPermissions: {
       type: "select",
       label: "Agent permissions",
@@ -2235,6 +2243,10 @@ export default async function plugin(bb: BbPluginApi) {
       secret: true,
     },
   });
+  // bb requests standing instructions synchronously when a provider session starts.
+  let { maxBuilders } = await settings.get();
+  settings.onChange((next) => { maxBuilders = next.maxBuilders; });
+
   async function permissionMode(): Promise<"auto" | "accept-edits" | "full"> {
     const { agentPermissions } = await settings.get();
     return agentPermissions === "full" || agentPermissions === "accept-edits" ? agentPermissions : "auto";
@@ -2727,7 +2739,7 @@ export default async function plugin(bb: BbPluginApi) {
     const entry = agentsByThread.get(threadId);
     if (entry === undefined || entry.factory.archivedAt !== null) return null;
     const { factory, agent } = entry;
-    if (agent.role === "lead") return leadCharter({ factoryName: factory.name, prefix: factory.prefix, mergePolicy: factory.mergePolicy, evidenceContract: factory.evidenceContract, tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled });
+    if (agent.role === "lead") return leadCharter({ maxBuilders, factoryName: factory.name, prefix: factory.prefix, mergePolicy: factory.mergePolicy, evidenceContract: factory.evidenceContract, tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled });
     if (agent.taskKey === null) return null;
     return workerReminder({ role: agent.role, factoryName: factory.name, taskKey: agent.taskKey, evidenceContract: factory.evidenceContract, tracks: factory.tracksEnabled, designReview: factory.designReviewEnabled, holdouts: factory.holdoutsEnabled, visualProof: factory.visualProofEnabled });
   });
@@ -3262,7 +3274,7 @@ export default async function plugin(bb: BbPluginApi) {
       permissionMode: await permissionModeFor(providerId),
       title: `${currentFactory.name} · Lead`,
       pinned: true,
-      prompt: leadPrompt({ holdouts: currentFactory.holdoutsEnabled, designReview: currentFactory.designReviewEnabled, tracks: currentFactory.tracksEnabled, evidenceContract: currentFactory.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergePolicy: currentFactory.mergePolicy }),
+      prompt: leadPrompt({ maxBuilders, holdouts: currentFactory.holdoutsEnabled, designReview: currentFactory.designReviewEnabled, tracks: currentFactory.tracksEnabled, evidenceContract: currentFactory.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergePolicy: currentFactory.mergePolicy }),
       pluginMetadata: { factory: currentFactory.prefix, role: "lead" },
     });
     await mutateFactory(currentFactory.prefix, (current) => {

@@ -6670,6 +6670,15 @@ test('holdout counts read the same on the page and in status', () => {
   assert.equal(holdoutPassRate({ tasks: 1, scenarios: 1, passed: 0, failed: 0, invalid: 1 }), null);
 });
 
+test('the builder setting reaches the Lead brief and updated standing instructions', async t => {
+  const { harness } = await holdoutFixture(t, { initial: { agents: [leadAgent] } });
+  const instructions = () => harness.registrations.instructionProvider({ threadId: 'thr_lead' });
+  assert.match(instructions(), /Builder concurrency limit: 3\./);
+  await harness.behavior.setSettings({ maxBuilders: 8 });
+  assert.match(instructions(), /Builder concurrency limit: 8\./);
+  assert.match(leadPrompt({ factoryName: 'Test', prefix: 'TEST', goal: null, maxBuilders: 8 }), /at most 8 concurrent Builder threads/);
+});
+
 test('the Lead\'s standing rules mention holdouts only for a factory that has them on', async t => {
   const on = await holdoutFixture(t, { initial: { agents: [builderAgent, leadAgent] } });
   const provider = on.harness.registrations.instructionProvider;
