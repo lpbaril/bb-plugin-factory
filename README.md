@@ -96,6 +96,35 @@ retain their current notification settings.
 Each agent also gets a short statement of its role with every turn, so its rules
 survive when a long conversation is compacted.
 
+### Per-factory Lead and Planner
+
+Use **Per-factory Lead and Planner** in the plugin settings when one project
+needs a different provider or model for planning. Enter a JSON object keyed by
+uppercase factory prefix. This example runs both roles on Codex for APP and
+changes only the Planner for WEB.
+
+```json
+{
+  "APP": {
+    "lead": { "providerId": "codex", "model": null, "reasoningLevel": null },
+    "plan": { "providerId": "codex", "model": null, "reasoningLevel": "high" }
+  },
+  "WEB": {
+    "plan": { "providerId": "claude-code", "model": null, "reasoningLevel": null }
+  }
+}
+```
+
+Include all three fields for each role you set. Use `null` for the provider's
+default model or reasoning level. Omit a role or prefix to inherit the global
+choice. Set the value to `{}` to clear all overrides.
+
+Compare `bb factory agents --factory APP` with `bb factory agents` to see the
+effective and global rosters. Both accept `--json`. A new Lead or Planner uses
+the effective choice. So does a design reviewer falling back to the Planner.
+Existing threads keep their settings. Presets and `agents set` still edit
+the global roster.
+
 ## Planning and coordination
 
 The Lead coordinates assignments and reports decisions. For a new feature,
