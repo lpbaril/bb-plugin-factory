@@ -1645,6 +1645,16 @@ const agentExecSchema = z.object({
   reasoningLevel: z.string().trim().min(1).max(100).nullable(),
 });
 export type AgentExec = z.infer<typeof agentExecSchema>;
+const factoryRoleOverridesSchema = z.record(
+  z.string().regex(/^[A-Z][A-Z0-9]{0,9}$/),
+  z.strictObject({
+    lead: agentExecSchema.optional(),
+    plan: agentExecSchema.optional(),
+  }),
+);
+export function parseFactoryRoleOverrides(raw: string) {
+  return factoryRoleOverridesSchema.parse(JSON.parse(raw));
+}
 const agentsConfigSchema = z.object({
   roles: z.record(z.string(), agentExecSchema),
   /** A model id sent as-is for the shadow reviewer, for models the picker can't list (such as Codex's gpt-daybreak-blue-latest). */
@@ -2165,6 +2175,21 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: z.number().int().min(0).max(2_000_000),
       default: 300_000,
     },
+    factoryRoleOverrides: {
+      type: "string",
+      label: "Per-factory Lead and Planner",
+      description: 'JSON keyed by uppercase factory prefix. Override lead or plan for new threads. For example: {"APP":{"plan":{"providerId":"codex","model":null,"reasoningLevel":null}}}. Check with bb factory agents --factory APP.',
+      experimental_multiline: true,
+      experimental_schema: z.string().max(20_000).refine((value) => {
+        try {
+          parseFactoryRoleOverrides(value);
+          return true;
+        } catch {
+          return false;
+        }
+      }, "Use a JSON object mapping factory prefixes to agent settings."),
+      default: "{}",
+    },
     prReviews: {
       type: "boolean",
       label: "Review factory pull requests automatically",
@@ -2305,6 +2330,14 @@ export default async function plugin(bb: BbPluginApi) {
     agents.shadowCustomModel = parsed.data.shadowCustomModel;
     return agents;
   }
+  async function readEffectiveAgents(prefix?: string): Promise<AgentsConfig> {
+    const agents = await readAgents();
+    if (prefix === undefined) return agents;
+    const overrides = parseFactoryRoleOverrides((await settings.get()).factoryRoleOverrides);
+    // readAgents returns a fresh roster. Never copy scoped choices into the saved global settings.
+    Object.assign(agents.roles, overrides[prefix]);
+    return agents;
+  }
   async function writeAgents(change: (agents: AgentsConfig) => void): Promise<AgentsConfig> {
     const agents = await readAgents();
     change(agents);
@@ -2330,8 +2363,8 @@ export default async function plugin(bb: BbPluginApi) {
    * behind what a provider accepts (Synthetic lists its reasoning levels only after a probe
    * refresh, for example). Silently running at the default would undo a deliberate choice.
    */
-  async function executionFor(key: AgentKey): Promise<{ providerId: string; model?: string; reasoningLevel?: ReasoningLevel }> {
-    const agents = await readAgents();
+  async function executionFor(key: AgentKey, prefix?: string): Promise<{ providerId: string; model?: string; reasoningLevel?: ReasoningLevel }> {
+    const agents = await readEffectiveAgents(prefix);
     const { providerId, reasoningLevel } = agents.roles[key];
     let model = modelOf(agents, key);
     let level = reasoningLevel;
@@ -2448,8 +2481,8 @@ export default async function plugin(bb: BbPluginApi) {
     return seats.map((seat) => seat.key);
   }
   /** What the Agents settings section shows: the saved choice and, for unset fields, the provider's defaults. */
-  async function agentsView() {
-    const agents = await readAgents();
+  async function agentsView(prefix?: string) {
+    const agents = await readEffectiveAgents(prefix);
     const warnings = await rosterCheck(agents);
     const rows = await Promise.all(
       AGENT_KEYS.map(async (key) => {
@@ -3253,7 +3286,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       : null;
 
-    const execution = await executionFor("lead");
+    const execution = await executionFor("lead", currentFactory.prefix);
     const { providerId } = execution;
     const thread = await bb.sdk.threads.spawn({
       projectId: currentFactory.bbProjectId,
@@ -3514,7 +3547,7 @@ export default async function plugin(bb: BbPluginApi) {
     let fellBack = false;
     const providers = await listProviders();
     if (providers !== null && !providers.some((provider) => provider.id === execution.providerId && provider.available)) {
-      execution = await executionFor("plan");
+      execution = await executionFor("plan", prefix);
       fellBack = true;
     }
     const started: { lens: DesignLens; threadId: string }[] = [];
@@ -4301,7 +4334,7 @@ export default async function plugin(bb: BbPluginApi) {
     // That's how a stuck Builder gets a fresh session: a new worktree would be on another branch.
     const openPr = args.role === "build" ? factory.prs.find((candidate) => candidate.taskKey === task.key && candidate.state === "open") : undefined;
     const continuing = openPr === undefined ? null : await continuingEnvironment(factory, task.key, openPr);
-    const execution = await executionFor(args.role);
+    const execution = await executionFor(args.role, factory.prefix);
     const { providerId } = execution;
     const pr = args.pr ?? null;
     // The shadow and the Risk reviewer report to nobody: the shadow's findings must not reach the Lead or
@@ -7987,9 +8020,16 @@ ${findings}`;
         }),
         agents: cliCommand({
           summary: "Show the provider, model and reasoning level each factory agent runs on",
-          options: { json },
+          options: {
+            factory: { type: "string", description: "Show effective agent settings for this factory prefix" },
+            json,
+          },
           async run(input) {
-            const view = await agentsView();
+            const prefix = prefixSchema.optional().safeParse(input.options.factory);
+            if (!prefix.success) {
+              throw new PluginCliError(prefix.error.issues[0]?.message ?? "Invalid prefix", { code: "invalid_prefix" });
+            }
+            const view = await agentsView(prefix.data);
             if (input.options.json) return { exitCode: 0, stdout: JSON.stringify(view) };
             const width = Math.max(...view.agents.map((row) => row.key.length));
             const lines = view.agents.map((row) => {

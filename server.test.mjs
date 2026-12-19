@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
+const { default: plugin, parseFactoryRoleOverrides, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
 const { isUiPath } = await import('./risk.ts');
 const { riskFacts, riskFlags, riskSummary, overallRisk, verificationRating, cleanRiskReason, riskComment, isSecurityPath, RISK_REASON_MAX } = await import('./risk.ts');
@@ -8008,4 +8008,55 @@ test('QA and reviewers are told to keep scratch in their own folder of the workt
   for (const role of ['build', 'plan', 'design']) {
     assert.doesNotMatch(workerPrompt({ role, factoryName: 'F', prefix: 'TEST', task, instructions: null, builderThreadId: null }), /## Disk space/);
   }
+});
+
+const scopedExec = { providerId: 'codex', model: 'custom-model', reasoningLevel: 'high' };
+
+test('factory role settings accept partial rosters and reject invalid prefixes, seats and executions', () => {
+  const roles = { lead: scopedExec, plan: scopedExec };
+  const value = { APP: roles, APP2: { plan: { providerId: 'other', model: null, reasoningLevel: null } } };
+  assert.deepEqual(parseFactoryRoleOverrides(JSON.stringify(value)), value);
+  assert.deepEqual(parseFactoryRoleOverrides('{}'), {});
+  for (const raw of ['{', '[]', 'null', '{"bad":{}}', '{"APP":{"qa":{}}}', '{"APP":{"lead":null}}',
+    '{"APP":{"plan":{"providerId":" ","model":null,"reasoningLevel":null}}}', '{"APP":{"plan":{"providerId":"other"}}}']) {
+    assert.throws(() => parseFactoryRoleOverrides(raw));
+  }
+});
+
+test('scoped Lead and Planner choices apply to starts and assignments without changing the global roster', async t => {
+  const { harness, spawns } = await fixture(t, false, { leadThreadId: null, agents: [] });
+  const roster = async (...options) => {
+    const result = await harness.behavior.runCli(['agents', '--json', ...options]);
+    assert.equal(result.exitCode, 0, JSON.stringify(result));
+    return JSON.parse(result.stdout).agents;
+  };
+  const invalid = await harness.behavior.runCli(['agents', '--factory', 'bad-prefix']);
+  assert.notEqual(invalid.exitCode, 0);
+  const global = await roster();
+  assert.deepEqual(await roster('--factory', 'TEST'), global);
+  const plan = { ...scopedExec, model: 'planner-model' };
+  const roles = { lead: scopedExec, plan };
+  await harness.behavior.setSettings({ factoryRoleOverrides: JSON.stringify({ TEST: roles }) });
+  const local = await roster('--factory', 'test');
+  for (const row of global) assert.deepEqual(local.find(item => item.key === row.key).exec, roles[row.key] ?? row.exec);
+  const text = await harness.behavior.runCli(['agents', '--factory', 'TEST']);
+  assert.match(text.stdout, /planner-model/);
+  const started = await harness.behavior.runCli(['start', 'TEST', '--json']);
+  assert.equal(started.exitCode, 0, JSON.stringify(started));
+  await harness.behavior.callRpc('task_assign', { taskKey: 'TEST-1', role: 'plan', instructions: null });
+  assert.deepEqual(spawns.map(({ providerId, model, reasoningLevel }) => ({ providerId, model, reasoningLevel })), [scopedExec, plan]);
+  assert.deepEqual(await roster('--factory', 'OTHER'), global);
+  assert.deepEqual(await roster(), global);
+  await harness.behavior.setSettings({ factoryRoleOverrides: '{}' });
+  assert.deepEqual(await roster('--factory', 'TEST'), global);
+});
+
+test('an unavailable design reviewer falls back to the scoped Planner', async t => {
+  const fx = await designFixture(t, {}, { providers: { list: async () => [{ id: 'other', available: true }, { id: 'codex', available: false }] } });
+  const roles = { plan: { ...scopedExec, providerId: 'other' } };
+  await fx.harness.behavior.setSettings({ factoryRoleOverrides: JSON.stringify({ TEST: roles }) });
+  assert.equal((await fx.markReady()).exitCode, 0);
+  assert.equal(fx.spawns.length, 3);
+  for (const { providerId, model, reasoningLevel } of fx.spawns) assert.deepEqual({ providerId, model, reasoningLevel }, roles.plan);
+  assert.ok(fx.posted.some(body => body.includes("Planner's (other)")));
 });
