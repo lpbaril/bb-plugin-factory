@@ -5653,7 +5653,9 @@ ${sections.join("\n\n---\n\n")}`;
       if (last !== undefined && Date.now() - last < OUTCOME_CHECK_MS) return;
       outcomeChecks.set(prefix, Date.now());
       const recent = factory.prs.filter((pr) => pr.state === "merged" && Date.now() - mergedTime(pr) < OUTCOME_WINDOW_MS);
-      for (const pr of recent) {
+      // Each check reads the whole factory record again, so settled PRs are left out here: reading it
+      // once per merged PR blocks bb's event loop for seconds on a large factory.
+      for (const pr of recent.filter((candidate) => candidate.postMergeCi?.settledAt == null)) {
         try {
           await checkPostMergeCi(prefix, hostId, repo, pr.number);
         } catch (error) {
