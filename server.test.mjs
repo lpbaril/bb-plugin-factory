@@ -7410,6 +7410,41 @@ test('CI checks that find nothing new make no Tasks call', async t => {
   assert.equal(methods.filter(method => method === 'getTaskByKey' || method === 'createComment').length, 0);
 });
 
+test('settled PRs cost no factory reads, while unsettled ones and reverts are still checked', async t => {
+  const now = new Date().toISOString();
+  const settled = (number) => mergedPr({ number, url: `https://example.org/${number}`, mergeSha: String(number).padStart(40, '0'), mergedAt: now, baseBranch: 'main', postMergeCi: { state: 'passed', checkedAt: now, failedAt: null, settledAt: now } });
+  const watched = [
+    mergedPr({ number: 7, mergeSha: MERGE_SHA, mergedAt: now, baseBranch: 'main' }),
+    mergedPr({ number: 8, mergeSha: 'e'.repeat(40), mergedAt: now, baseBranch: 'main', postMergeCi: { state: 'failed', checkedAt: now, failedAt: now, settledAt: null }, outcomes: [{ kind: 'ci-failure', at: now, ref: 'CI', note: null, clearedAt: null, taskKey: null }] }),
+  ];
+  // Every read of the factory record looks up its KV entry first.
+  const readsInOnePass = async (prs, over = {}) => {
+    const result = await outcomeFixture(t, { prs, runs: () => [ciRun('success')], ...over });
+    const get = result.bb.storage.kv.get;
+    let reads = 0;
+    result.bb.storage.kv.get = (key) => {
+      if (key === 'factory:TEST') reads++;
+      return get(key);
+    };
+    await runPasses(result.harness);
+    result.bb.storage.kv.get = get;
+    return { ...result, reads };
+  };
+  const one = await readsInOnePass([settled(100)]);
+  const many = await readsInOnePass(Array.from({ length: 20 }, (_, i) => settled(100 + i)));
+  assert.ok(one.reads > 0, 'reads are counted');
+  assert.equal(many.reads, one.reads, 'settled PRs add no reads');
+  assert.equal(many.runCalls().length, 0);
+
+  const reverts = () => [{ number: 200, title: 'Revert "x"', body: 'Reverts owner/repo#100', mergedAt: new Date().toISOString(), url: 'https://example.org/200' }];
+  const mixed = await readsInOnePass([settled(100), ...watched, settled(101)], { reverts });
+  assert.deepEqual(mixed.runCalls().map(args => args[args.indexOf('--commit') + 1]), [MERGE_SHA, 'e'.repeat(40)], 'only the unsettled PRs are checked');
+  const byNumber = new Map((await readPrs(mixed.bb)).map(pr => [pr.number, pr]));
+  assert.equal(byNumber.get(7).postMergeCi.state, 'passed');
+  assert.notEqual(byNumber.get(8).outcomes[0].clearedAt, null, 'a passing rerun still clears the failure');
+  assert.deepEqual(byNumber.get(100).outcomes.map(signal => [signal.kind, signal.ref]), [['revert', '#200']], 'a settled PR is still checked for reverts');
+});
+
 // ----- Visual proof -----
 
 test('UI paths are what a person sees; tests are not; a UI change without screenshots is at least Medium', () => {
