@@ -12,6 +12,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
+const { lastAction, describeQuietAgent } = await import('./silence.ts');
 const { isUiPath } = await import('./risk.ts');
 const { riskFacts, riskFlags, riskSummary, overallRisk, verificationRating, cleanRiskReason, riskComment, isSecurityPath, RISK_REASON_MAX } = await import('./risk.ts');
 const { shareBarWidth, sharePercent } = await import('./token-profile.ts');
@@ -56,6 +57,7 @@ async function fixture(t, fallback = false, initial = {}, overrides = {}) {
       providers: { models: async () => ({ models: [] }), ...overrides.providers },
       threads: {
         get: async () => makeThreadResponse({ id: 'thr_builder', environmentId: 'env_builder' }),
+        list: async () => [],
         spawn: async args => {
           spawns.push(args);
           if (fallback && args.environment.type === 'host') throw new Error('No worktree');
@@ -755,7 +757,7 @@ test('a nightly report saved before the blocker check still loads', async t => {
   const { bb, harness } = await nightlyFixture(t, () => []);
   await bb.storage.kv.set('nightly-report:TEST', { at: '2026-12-01T03:00:00.000Z', movedToDone: ['TEST-1'], stalled: [], readyPlans: [], error: null, dismissed: false });
   const report = await nightly(harness);
-  assert.deepEqual([report.movedToDone, report.clearedBlockers], [['TEST-1'], []]);
+  assert.deepEqual([report.movedToDone, report.clearedBlockers, report.silentAgents], [['TEST-1'], [], []]);
 });
 
 test('a dismissed cleared blocker stays hidden until another one clears', async t => {
@@ -772,6 +774,142 @@ test('a dismissed cleared blocker stays hidden until another one clears', async 
   assert.deepEqual(report.clearedBlockers.map(task => task.taskKey), ['TEST-2', 'TEST-3']);
   assert.equal(messages.length, 0);
   assert.deepEqual(moved, [], 'nothing is started');
+});
+
+const HOUR = 3_600_000;
+const agentOf = (threadId, role, taskKey) => ({ threadId, role, taskKey, providerId: 'codex', createdAt: '', pr: null });
+const eventAgo = (hours, type = 'item/completed', data = { item: { type: 'agentMessage' } }) => ({ type, data, createdAt: Date.now() - hours * HOUR });
+const askedAgo = (hours, title, status = 'pending') => eventAgo(hours, 'system/interaction/lifecycle', { interaction: { id: 'int_1', status, payload: { title } } });
+/** Working threads by id: { log, status?, asking? }, each log oldest first. Change the object to move the story on. */
+function workingThreads(threads) {
+  const reads = [];
+  const response = (id, { status = 'active', asking = false, ...rest }) => ({ ...makeThreadResponse({ id, status, ...rest }), hasPendingInteraction: asking });
+  return { reads, sdk: {
+    get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threads[threadId]?.status ?? (threads[threadId] ? 'active' : 'idle') }),
+    list: async ({ offset = 0, limit = 500 }) => Object.entries(threads).map(([id, thread]) => response(id, { ...thread, log: undefined })).slice(offset, offset + limit),
+    events: { list: async args => {
+      reads.push(args.threadId);
+      const { log } = threads[args.threadId] ?? { log: [] };
+      if (log instanceof Error) throw log;
+      return eventLog(log.map((event, index) => ({ seq: index + 1, ...event }))).events.list(args);
+    } },
+  } };
+}
+const quietRpc = harness => harness.behavior.callRpc('factory_quiet_agents', { prefix: 'TEST' });
+
+test('an agent is silent after two hours with no event, however long its turn has run', async t => {
+  const agents = [agentOf('thr_hung', 'build', 'TEST-1'), agentOf('thr_long', 'build', 'TEST-2'), agentOf('thr_near', 'plan', 'TEST-3'), agentOf('thr_done', 'plan', 'TEST-4'), agentOf('thr_archived', 'plan', 'TEST-5')];
+  const { sdk, reads } = workingThreads({
+    thr_hung: { log: [eventAgo(9, 'turn/started', {}), eventAgo(3, 'item/started', { item: { type: 'commandExecution', command: 'npm test', presentation: { label: { pending: 'Running command', completed: 'Ran command' } } } })] },
+    thr_long: { log: [eventAgo(25, 'turn/started', {}), eventAgo(0.1)] },
+    thr_near: { log: [eventAgo(1.9)] },
+    thr_done: { log: [eventAgo(30)], status: 'idle' },
+    thr_archived: { log: [eventAgo(30)], archivedAt: Date.now() },
+    thr_stranger: { log: [eventAgo(30)] },
+  });
+  const { harness, messages } = await nightlyFixture(t, () => [], { agents }, { threads: sdk });
+  const quiet = await quietRpc(harness);
+  assert.deepEqual(quiet.map(({ since, ...agent }) => agent), [{ threadId: 'thr_hung', taskKey: 'TEST-1', role: 'Builder', state: 'silent', last: 'Running command: npm test' }]);
+  assert.deepEqual([...reads].sort(), ['thr_hung', 'thr_long', 'thr_near'], 'one small read per working agent of this factory');
+  const doctor = await harness.behavior.callRpc('factory_doctor', { prefix: 'TEST' });
+  assert.deepEqual(doctor.boardHealth.quietAgents, quiet);
+  assert.equal(doctor.recommendedActions.find(action => action.id === 'silent-agents').command, null);
+  assert.match((await harness.behavior.runCli(['doctor', 'TEST'])).stdout, /TEST-1 Builder: no sign of life for 3 h \(Running command: npm test\)/);
+  assert.equal(messages.length, 0);
+});
+
+test('an agent waiting for the person is listed apart and never called silent', async t => {
+  const agents = [agentOf('thr_lead', 'lead', null), agentOf('thr_build', 'build', 'TEST-1'), agentOf('thr_answered', 'build', 'TEST-2')];
+  const { sdk } = workingThreads({
+    thr_lead: { log: [askedAgo(5, 'Merge it?'), eventAgo(4)], asking: true },
+    thr_build: { log: [askedAgo(0.5, 'Which one?')], asking: true },
+    thr_answered: { log: [askedAgo(6, 'Old one'), askedAgo(5, 'Old one', 'resolved')], asking: true },
+  });
+  const { harness, messages } = await nightlyFixture(t, () => [], { agents }, { threads: sdk });
+  assert.deepEqual((await quietRpc(harness)).map(agent => [agent.taskKey, agent.state, agent.last]), [[null, 'waiting', 'Merge it?'], ['TEST-1', 'waiting', 'Which one?']]);
+  const { stdout } = await harness.behavior.runCli(['doctor', 'TEST']);
+  assert.match(stdout, /Lead: asked 5 h ago \(Merge it\?\)/);
+  assert.doesNotMatch(stdout, /no sign of life/);
+  await harness.runSchedule('nightly-check');
+  assert.deepEqual((await nightly(harness))?.silentAgents ?? [], []);
+  assert.equal(messages.length, 0);
+});
+
+test('a silent agent no longer hides its stalled task or a cleared blocker', async t => {
+  const agents = [agentOf('thr_build', 'build', 'TEST-1'), agentOf('thr_plan', 'plan', 'TEST-3')];
+  const threads = { thr_build: { log: [eventAgo(1)] }, thr_plan: { log: [eventAgo(1)] } };
+  const { harness, messages } = await nightlyFixture(t, () => [boardTask('TEST-1', 'in_progress'), boardTask('TEST-2', 'done'), waiting('TEST-3', 'todo', 'Depends on: TEST-2')], { agents }, { threads: workingThreads(threads).sdk });
+  const flagged = async () => {
+    const health = await healthOf(harness);
+    return [health.inProgressWithoutLiveWorker, health.clearedBlockers].map(list => list.map(task => task.taskKey));
+  };
+  assert.deepEqual(await flagged(), [[], []]);
+  threads.thr_build.log = [eventAgo(3)];
+  threads.thr_plan.log = [eventAgo(3)];
+  assert.deepEqual(await flagged(), [['TEST-1'], ['TEST-3']]);
+  assert.equal(messages.length, 0);
+});
+
+test('an agent whose last event cannot be read is not called silent', async t => {
+  const agents = [agentOf('thr_unread', 'build', 'TEST-1'), agentOf('thr_empty', 'build', 'TEST-2'), agentOf('thr_hung', 'build', 'TEST-3')];
+  const { sdk } = workingThreads({ thr_unread: { log: new Error('offline') }, thr_empty: { log: [] }, thr_hung: { log: [eventAgo(3)] } });
+  const { harness } = await nightlyFixture(t, () => [], { agents }, { threads: sdk });
+  assert.deepEqual((await quietRpc(harness)).map(agent => agent.threadId), ['thr_hung']);
+});
+
+test('silent agents past the first page of threads are still found', async t => {
+  const threads = Object.fromEntries(Array.from({ length: 500 }, (_, index) => [`thr_other_${index}`, { log: [] }]));
+  threads.thr_hung = { log: [eventAgo(3)] };
+  const { harness } = await nightlyFixture(t, () => [], { agents: [agentOf('thr_hung', 'build', 'TEST-1')] }, { threads: workingThreads(threads).sdk });
+  assert.deepEqual((await quietRpc(harness)).map(agent => agent.threadId), ['thr_hung']);
+});
+
+test('the nightly check reports silent agents, and a new silence brings a dismissed report back', async t => {
+  const threads = { thr_build: { log: [eventAgo(3)] } };
+  const { harness, messages, moved } = await nightlyFixture(t, () => [], { agents: [agentOf('thr_build', 'build', 'TEST-1')] }, { threads: workingThreads(threads).sdk });
+  await harness.runSchedule('nightly-check');
+  assert.deepEqual((await nightly(harness)).silentAgents.map(agent => agent.taskKey), ['TEST-1']);
+  assert.match((await harness.behavior.runCli(['nightly', 'TEST'])).stdout, /Gone silent: TEST-1 Builder: no sign of life for 3 h \(wrote a message\)/);
+  await harness.behavior.callRpc('factory_nightly_dismiss', { prefix: 'TEST' });
+  await harness.runSchedule('nightly-check');
+  assert.equal((await nightly(harness)).dismissed, true, 'the same silence stays hidden');
+  threads.thr_build.log = [eventAgo(2.5)];
+  await harness.runSchedule('nightly-check');
+  assert.equal((await nightly(harness)).dismissed, false);
+  assert.equal(messages.length, 0);
+  assert.deepEqual(moved, []);
+});
+
+test('hiding a quiet agent on the page lasts until it goes quiet again, and only the page can do it', async t => {
+  const threads = { thr_a: { log: [eventAgo(4)] }, thr_b: { log: [eventAgo(3)] } };
+  const { harness } = await nightlyFixture(t, () => [], { agents: [agentOf('thr_a', 'build', 'TEST-1'), agentOf('thr_b', 'build', 'TEST-2')] }, { threads: workingThreads(threads).sdk });
+  const [first] = await quietRpc(harness);
+  const input = { prefix: 'TEST', keys: [`${first.threadId}:silent:${first.since}`] };
+  await assert.rejects(harness.behavior.callRpc('factory_quiet_agents_dismiss', input, { experimental_caller: { kind: 'plugin', pluginId: 'other' } }), /Only the Factory page/);
+  assert.deepEqual((await harness.behavior.callRpc('factory_quiet_agents_dismiss', input)).map(agent => agent.threadId), ['thr_b']);
+  assert.deepEqual((await quietRpc(harness)).map(agent => agent.threadId), ['thr_b']);
+  assert.equal((await healthOf(harness)).quietAgents.length, 2, 'the doctor report still lists everything');
+  threads.thr_a.log = [eventAgo(2.5)];
+  assert.deepEqual((await quietRpc(harness)).map(agent => agent.threadId), ['thr_b', 'thr_a']);
+});
+
+test('the last action reads plainly for every kind of event seen in real silences', () => {
+  const item = (type, data) => lastAction([{ type, data }]);
+  assert.equal(item('client/turn/requested', {}), 'its turn was requested but never started');
+  assert.equal(item('turn/started', {}), 'its turn started, then nothing');
+  const sleep = { type: 'sleep', durationMs: 9 * HOUR };
+  assert.equal(item('provider/unhandled', { rawType: 'item/started', rawEvent: { params: { item: sleep } } }), 'went to sleep for 9 h');
+  assert.equal(item('provider/unhandled', { rawType: 'item/completed', rawEvent: { params: { item: sleep } } }), 'finished sleeping');
+  assert.equal(item('item/completed', { item: { type: 'reasoning' } }), 'was thinking');
+  assert.equal(item('item/completed', null), 'worked');
+  assert.equal(item('something/new', 'odd'), 'last event: something/new');
+  assert.equal(item('item/reasoning/textDelta', { delta: 'x' }), 'was thinking');
+  assert.equal(item('item/agentMessage/delta', { delta: 'x' }), 'was writing a message');
+  assert.equal(lastAction([{ type: 'thread/contextWindowUsage/updated', data: {} }, { type: 'provider/unhandled', data: {} }, { type: 'client/turn/requested', data: {} }]), 'its turn was requested but never started');
+  assert.equal(item('item/started', { item: { type: 'commandExecution', command: 'x'.repeat(200) } }).length, 'commandExecution: '.length + 80);
+  const agent = { threadId: 'thr_1', taskKey: null, role: 'Lead', state: 'waiting', since: '2026-12-01T00:00:00.000Z', last: 'Go?' };
+  assert.equal(describeQuietAgent(agent, '2026-12-01T00:00:01.000Z'), 'Lead: asked 1 min ago (Go?)');
+  assert.equal(describeQuietAgent(agent, '2026-12-04T00:00:00.000Z'), 'Lead: asked 3 days ago (Go?)');
 });
 
 test('tasks with no agents or only a Planner are not stalled; a quiet worker is', async t => {

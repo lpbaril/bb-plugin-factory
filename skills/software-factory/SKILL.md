@@ -177,10 +177,16 @@ or `--before YYYY-MM-DD` to count only PRs opened in that window, for example to
 before and after a change.
 
 A nightly check updates the ledger, moves merged tasks to Done and looks for stalled
-work and for Backlog or To do tasks whose blocker has finished. Write a blocker in the
-task's description as `Depends on: APP-12`. The check messages no agent; the person reads its findings on the Factory page or with
+work, for Backlog or To do tasks whose blocker has finished and for agents that have gone
+silent. Write a blocker in the task's description as `Depends on: APP-12`. The check
+messages no agent; the person reads its findings on the Factory page or with
 `bb factory nightly`. Mark a long-running coordination task, or one only the person can
 finish, with `bb factory task-kind APP-88 coordination|person` so it isn't reported.
+
+An agent at work whose thread shows nothing for 2 hours is reported as silent, on the
+Factory page and by `bb factory doctor`, with the last thing it did. Its task then counts
+as having no active worker. Nothing is stopped or restarted: the person decides. So don't
+wait with one sleep of 2 hours or more; an agent doing that looks hung.
 
 ## Keeping CI costs down
 
@@ -205,7 +211,7 @@ skip docs-only changes. PRs stay drafts until every reviewer approves, so
 | `bb factory restore APP` | Restore an archived factory. Deleting a factory is only possible from the Factory page. |
 | `bb factory create --prefix APP [--project proj_...] [--name "..."] [--mode auto\|greenfield\|brownfield] [--init-specs]` | Create a factory and its Tasks tracker (or reuse a tracker with that prefix). Optionally set the project mode and scaffold missing Spec-Driven alignment files. |
 | `bb factory start APP [--goal "..."] [--mode auto\|greenfield\|brownfield] [--init-specs]` | Start the Lead thread with Greenfield/Brownfield detection and optional spec scaffolding. |
-| `bb factory doctor [APP] [--mode auto\|greenfield\|brownfield]` | Inspect Greenfield/Brownfield mode, Spec-Driven alignment files (`AGENTS.md`, `.specify/memory/constitution.md`, `docs/`), and board health (merged PRs still open, In-Progress tasks without live workers, READY plans awaiting Builders). |
+| `bb factory doctor [APP] [--mode auto\|greenfield\|brownfield]` | Inspect Greenfield/Brownfield mode, Spec-Driven alignment files (`AGENTS.md`, `.specify/memory/constitution.md`, `docs/`), and board health (merged PRs still open, In-Progress tasks without live workers, READY plans awaiting Builders, agents gone silent or waiting for the person). |
 | `bb factory init-specs [APP] [--mode greenfield\|brownfield]` | Scaffold missing Spec-Driven alignment files in the repository without overwriting existing files. |
 | `bb factory reconcile [APP] [--notify-lead]` | Move tasks with already-merged PRs to Done, audit stalled In-Progress tasks, and optionally send a status/alignment brief to the Lead thread. |
 | `bb factory assign APP-12 --role plan\|build\|qa\|design\|review1\|review2\|security [--instructions "..."]` | Spawn a specialist for the task as the Lead's child. Planner uses the project checkout; Builder and Designer get a new worktree, except that a Builder for a task with an open PR continues in the worktree on that PR's branch (refused if none is left or a Builder is still running there); QA and reviewers reuse the task's builder worktree. PR reviewers are normally started automatically instead. |

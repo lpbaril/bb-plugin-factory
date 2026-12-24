@@ -37,6 +37,7 @@ import type {
   rpcContract,
 } from "./server";
 import { describeClearedBlocker } from "./blockers";
+import { describeQuietAgent, quietKey, type QuietAgent } from "./silence";
 import type { RepoInspection } from "./host-contract";
 import { DESIGN_LENS_LABELS, MERGE_POLICIES, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, rosterWarnings, showExec, type RosterPreset } from "./roster";
@@ -972,6 +973,7 @@ function FactoryView({ prefix }: { prefix: string }) {
           </div>
         </div>
         {error === null ? null : <Alert>{error}</Alert>}
+        <QuietNotice prefix={prefix} />
         <NightlyNotice prefix={prefix} />
       </div>
       <Board
@@ -1014,6 +1016,87 @@ function FactoryView({ prefix }: { prefix: string }) {
 }
 const EMPTY_AGENTS: Agent[] = [];
 
+// ---------- Quiet agents ----------
+
+const QUIET_REFRESH_MS = 10 * 60 * 1000;
+const QUIET_TITLES = { silent: "No sign of life", waiting: "Waiting for your answer" } as const;
+
+/** Agents that have gone silent, and agents waiting for the person. Silence sends no event, so this also looks on a timer. */
+function QuietNotice({ prefix }: { prefix: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const region = useRef<HTMLDivElement>(null);
+  const latest = useRef(0);
+  const [agents, setAgents] = useState<QuietAgent[]>([]);
+  const show = useCallback((call: Promise<QuietAgent[]>) => {
+    const request = ++latest.current;
+    call.then((next) => { if (request === latest.current) setAgents(next); }, () => {});
+  }, []);
+  const refresh = useCallback(() => show(rpc.call("factory_quiet_agents", { prefix })), [rpc, prefix, show]);
+  useEffect(() => {
+    setAgents([]);
+    refresh();
+    const whenVisible = () => { if (document.visibilityState === "visible") refresh(); };
+    const timer = setInterval(whenVisible, QUIET_REFRESH_MS);
+    document.addEventListener("visibilitychange", whenVisible);
+    return () => {
+      latest.current += 1;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", whenVisible);
+    };
+  }, [refresh]);
+  useRealtime("board-changed", (payload) => {
+    const changed = (payload as { prefix?: string } | null)?.prefix;
+    if (changed === undefined || changed === prefix) refresh();
+  });
+  const groups = (["silent", "waiting"] as const)
+    .map((state) => ({ state, members: agents.filter((agent) => agent.state === state) }))
+    .filter((group) => group.members.length > 0);
+  // Announced without the durations, or every refresh would read the whole notice out again.
+  const announcement = groups
+    .map(({ state, members }) => `${QUIET_TITLES[state]}: ${members.map((agent) => (agent.taskKey === null ? agent.role : `${agent.taskKey} ${agent.role}`)).join(", ")}`)
+    .join(". ");
+  return (
+    <div ref={region} tabIndex={-1} className="outline-none">
+      <div role="status" className="sr-only">{announcement}</div>
+      {groups.length === 0 ? null : (
+        <div className="flex items-start justify-between gap-3 rounded-md border border-border bg-muted/20 p-3 text-xs">
+          <div className="min-w-0 space-y-2">
+            {groups.map(({ state, members }) => (
+              <div key={state} className="space-y-1">
+                <div className={state === "silent" ? "font-medium text-amber-600 dark:text-amber-400" : "font-medium"}>{QUIET_TITLES[state]}</div>
+                {members.map((agent) => (
+                  <button
+                    key={quietKey(agent)}
+                    type="button"
+                    className="block max-w-full text-left text-muted-foreground underline-offset-2 [overflow-wrap:anywhere] hover:underline"
+                    onClick={() => navigate.toThread(agent.threadId, { split: true })}
+                  >
+                    {describeQuietAgent(agent, Date.now())}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label="Dismiss quiet agents"
+            onClick={() => {
+              setAgents([]);
+              // The button is about to go; without this, keyboard focus would fall back to the top of the page.
+              region.current?.focus();
+              show(rpc.call("factory_quiet_agents_dismiss", { prefix, keys: agents.map(quietKey) }));
+            }}
+          >
+            Dismiss
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ---------- Nightly check ----------
 
 function NightlyNotice({ prefix }: { prefix: string }) {
@@ -1035,6 +1118,7 @@ function NightlyNotice({ prefix }: { prefix: string }) {
     report.stalled.length === 0 ? null : `Stalled, no active worker: ${report.stalled.map((task) => `${task.taskKey} (${task.title})`).join(", ")}`,
     report.readyPlans.length === 0 ? null : `READY plans waiting for a Builder: ${report.readyPlans.map((task) => `${task.taskKey} (${task.title})`).join(", ")}`,
     report.clearedBlockers.length === 0 ? null : `Blocker cleared, waiting for your go: ${report.clearedBlockers.map(describeClearedBlocker).join("; ")}`,
+    report.silentAgents.length === 0 ? null : `Gone silent: ${report.silentAgents.map((agent) => describeQuietAgent(agent, report.at)).join("; ")}`,
   ].filter((line) => line !== null);
   if (lines.length === 0) return null;
   return (
@@ -2109,6 +2193,19 @@ function AlignmentDialog({
                 <span>{doctor.boardHealth.clearedBlockers.map(describeClearedBlocker).join("; ")}</span>
               )}
             </div>
+            {(["silent", "waiting"] as const).map((state) => {
+              const agents = doctor.boardHealth.quietAgents.filter((agent) => agent.state === state);
+              return (
+                <div key={state}>
+                  <span className="font-medium">{state === "silent" ? "Agents gone silent: " : "Agents waiting for your answer: "}</span>
+                  {agents.length === 0 ? (
+                    <span className="text-muted-foreground">None</span>
+                  ) : (
+                    <span className={state === "silent" ? "text-amber-600 dark:text-amber-400" : undefined}>{agents.map((agent) => describeQuietAgent(agent, Date.now())).join("; ")}</span>
+                  )}
+                </div>
+              );
+            })}
             <div>
               <span className="font-medium">Open PRs in flight: </span>
               {doctor.boardHealth.openPrsAwaitingAction.length === 0 ? (

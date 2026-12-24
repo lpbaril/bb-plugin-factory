@@ -577,8 +577,8 @@ it. The rule never reaches the repository without that PR.
 
 At 3:00 server time, for each factory that isn't archived, Factory reads new turns
 into the ledger, moves tasks with merged PRs to Done, and looks for stalled tasks,
-READY plans waiting for a Builder and tasks whose blocker has cleared. It runs only
-while bb is running, and a failure also shows in `bb plugin list`.
+READY plans waiting for a Builder, tasks whose blocker has cleared and agents that have
+gone silent. It runs only while bb is running, and a failure also shows in `bb plugin list`.
 
 **It never messages an agent**, so nothing starts while nobody is watching. Findings
 wait for you in a notice on the Factory page and in `bb factory nightly [APP]`.
@@ -595,6 +595,23 @@ with no agents is treated as yours, and one with only a Planner as coordination.
 Planner-only task with a READY plan still shows as waiting for a Builder, so mark a
 long-running task with `bb factory task-kind APP-88 coordination` or `person` to stop
 reporting it, and `work` to undo that. The Lead or you can set this.
+
+## Quiet agents
+
+The Factory page also shows, during the day, agents that are at work but quiet:
+
+- **No sign of life**: nothing has happened in the agent's thread for 2 hours. The line
+  gives the task, the role and the last thing it did, such as a command it ran or a long
+  sleep it started. Long turns are normal and aren't reported; long silences are.
+- **Waiting for your answer**: the agent asked you something and can't go on until you
+  reply. It shows as soon as the page refreshes and is never called silent.
+
+Select a line to open that agent's thread. **Factory never stops, restarts or messages a
+quiet agent**; you decide. Dismissing hides that silence or question, and a new one shows
+again. The page looks when you open it, when the board changes and every 10 minutes.
+
+`bb factory doctor` lists both kinds and the nightly check lists the silent ones. A silent
+agent doesn't count as working, so its task can show as stalled.
 
 ## Cleaning up finished tasks
 

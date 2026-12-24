@@ -18,6 +18,7 @@ import {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { blockerKeys, describeClearedBlocker } from "./blockers";
+import { describeQuietAgent, lastAction, openQuestion, quietKey, SILENCE_LIMIT_MS, type QuietAgent } from "./silence";
 import { hostContract, isDisposableBranch, repoInspectionSchema, type RepoInspection } from "./host-contract";
 import { createFactoryStorage } from "./factory-storage";
 import {
@@ -113,6 +114,16 @@ type Task = z.infer<typeof taskSchema>;
 
 /** A Backlog or To do task whose description names blockers that have all finished. */
 const clearedBlockerSchema = z.object({ taskKey: z.string(), title: z.string(), done: z.array(z.string()), canceled: z.array(z.string()) });
+
+/** A working agent that has shown nothing for hours, or one waiting for the person's answer. */
+const quietAgentSchema = z.object({
+  threadId: z.string(),
+  taskKey: z.string().nullable(),
+  role: z.string(),
+  state: z.enum(["silent", "waiting"]),
+  since: z.string(),
+  last: z.string(),
+});
 
 const taskResultSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), task: taskSchema }),
@@ -1614,6 +1625,7 @@ export const factoryDoctorSchema = z.object({
     ),
     blockedTasks: z.array(z.object({ taskKey: z.string(), title: z.string() })),
     clearedBlockers: z.array(clearedBlockerSchema),
+    quietAgents: z.array(quietAgentSchema),
   }),
   recommendedActions: z.array(
     z.object({
@@ -1723,6 +1735,8 @@ const nightlyReportSchema = z.object({
   readyPlans: z.array(z.object({ taskKey: z.string(), title: z.string() })),
   /** Defaults to none, so reports saved before this check still load. */
   clearedBlockers: z.array(clearedBlockerSchema).default([]),
+  /** Silent ones only: a question asked at 3:00 may be answered by the time the person reads this. */
+  silentAgents: z.array(quietAgentSchema).default([]),
   error: z.string().nullable(),
   /** The person has read it. A later run stays read only if it finds exactly the same things. */
   dismissed: z.boolean(),
@@ -1846,6 +1860,14 @@ export const rpcContract = defineRpcContract({
   factory_nightly_dismiss: {
     input: z.object({ prefix: z.string() }),
     output: nightlyReportSchema.nullable(),
+  },
+  factory_quiet_agents: {
+    input: z.object({ prefix: z.string() }),
+    output: z.array(quietAgentSchema),
+  },
+  factory_quiet_agents_dismiss: {
+    input: z.object({ prefix: z.string(), keys: z.array(z.string().max(200)).max(50) }),
+    output: z.array(quietAgentSchema),
   },
   factory_runs: {
     input: z.object({ prefix: z.string(), taskKey: z.string().nullable() }),
@@ -2025,6 +2047,10 @@ export function supervisorAction(
   if (category !== null && PERMANENT_CATEGORIES.includes(category)) return "escalate";
   return event.attemptNumber <= 1 ? "retry" : "escalate";
 }
+
+/** One page of a project's unarchived threads, and how many hidden quiet agents a factory remembers. */
+const QUIET_THREAD_PAGE = 500;
+const QUIET_DISMISSED_KEPT = 50;
 
 /** The fields of a thread event the run ledger reads. */
 type RunEvent = { seq: number | string; type: string; createdAt: number; data: unknown };
@@ -2907,6 +2933,47 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ----- Project Alignment & Factory Doctor -----
 
+  /** The factory's agents that are at work, with whether each waits for the person's answer. */
+  async function workingAgents(factory: Factory): Promise<{ agent: Agent; asking: boolean }[]> {
+    const agents = new Map(listedAgents(factory).map((agent) => [agent.threadId, agent]));
+    const working: { agent: Agent; asking: boolean }[] = [];
+    if (agents.size === 0) return working;
+    // By project, not by thread: a factory has thousands of agents, but few threads that aren't archived.
+    for (let offset = 0; ; offset += QUIET_THREAD_PAGE) {
+      const page = await bb.sdk.threads.list({ projectId: factory.bbProjectId, archived: false, includeHidden: true, limit: QUIET_THREAD_PAGE, offset });
+      for (const thread of page) {
+        const agent = agents.get(thread.id);
+        if (agent === undefined || thread.archivedAt !== null || thread.deletedAt !== null) continue;
+        if (thread.status === "active" || thread.status === "starting" || thread.status === "pending") working.push({ agent, asking: thread.hasPendingInteraction });
+      }
+      if (page.length < QUIET_THREAD_PAGE) return working;
+    }
+  }
+  /** Agents at work that have shown nothing for SILENCE_LIMIT_MS, and those waiting for the person, longest first. */
+  async function quietAgents(factory: Factory): Promise<QuietAgent[]> {
+    const quiet: QuietAgent[] = [];
+    for (const { agent, asking } of await workingAgents(factory)) {
+      const who = { threadId: agent.threadId, taskKey: agent.taskKey, role: ROLES[agent.role].label };
+      try {
+        if (asking) {
+          const [asked] = await bb.sdk.threads.events.list({ threadId: agent.threadId, types: ["system/interaction/lifecycle"], order: "desc", limit: "1" });
+          const question = asked === undefined ? null : openQuestion(asked);
+          // Answered since the listing: it is working again.
+          if (asked !== undefined && question !== null) quiet.push({ ...who, state: "waiting", since: new Date(asked.createdAt).toISOString(), last: question });
+          continue;
+        }
+        const latest = await bb.sdk.threads.events.list({ threadId: agent.threadId, order: "desc", limit: "10" });
+        const newest = latest[0];
+        if (newest === undefined || Date.now() - newest.createdAt < SILENCE_LIMIT_MS) continue;
+        quiet.push({ ...who, state: "silent", since: new Date(newest.createdAt).toISOString(), last: lastAction(latest) });
+      } catch (error) {
+        // Not knowing isn't silence: a false alarm could cost a healthy agent its work.
+        bb.log.warn(`could not read the last event of ${agent.threadId}: ${String(error)}`);
+      }
+    }
+    return quiet.sort((a, b) => a.since.localeCompare(b.since));
+  }
+
   async function computeDoctorReport(factory: Factory, preloadedTasks?: Task[]): Promise<FactoryDoctorReport> {
     const inspected = await inspectProjectRepo(factory);
     const boardTasks = preloadedTasks ?? (await listTasks(factory));
@@ -2924,11 +2991,16 @@ export default async function plugin(bb: BbPluginApi) {
     const blockedTasks: FactoryDoctorReport["boardHealth"]["blockedTasks"] = [];
     const markedNotStalled: FactoryDoctorReport["boardHealth"]["markedNotStalled"] = [];
     const clearedBlockers: FactoryDoctorReport["boardHealth"]["clearedBlockers"] = [];
+    const quiet = await quietAgents(factory);
+    const silentAgents = quiet.filter((agent) => agent.state === "silent");
+    const silentThreads = new Set(silentAgents.map((agent) => agent.threadId));
     const tasksByKey = new Map(boardTasks.map((task) => [task.key, task]));
     // Agents the factory starts itself (design reviewers, the Scenario writer, the shadow) neither keep a task alive nor own it.
     const agentsOf = (taskKey: string) => factory.agents.filter((agent) => agent.taskKey === taskKey && agent.role !== "lead" && !ROLES[agent.role].factoryStarted);
+    /** A silent agent doesn't count, or a hung one would hide its task from every check below. */
     const anyAgentActive = async (agents: Factory["agents"]) => {
       for (const agent of agents) {
+        if (silentThreads.has(agent.threadId)) continue;
         const thread = await bb.sdk.threads.get({ threadId: agent.threadId }).catch(() => null);
         if (
           thread !== null &&
@@ -3054,11 +3126,21 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
 
+    if (silentAgents.length > 0) {
+      recommendedActions.push({
+        id: "silent-agents",
+        title: `${silentAgents.length} working agent(s) have gone silent (${silentAgents.map((a) => a.taskKey ?? a.role).join(", ")})`,
+        detail: `Nothing was stopped or restarted. Open the thread to see where it is: stop it, or send it a message. ${silentAgents.map((a) => describeQuietAgent(a, Date.now())).join("; ")}.`,
+        command: null,
+        tone: "warn",
+      });
+    }
+
     if (inProgressWithoutLiveWorker.length > 0) {
       recommendedActions.push({
         id: "triage-idle-in-progress",
         title: `Triage ${inProgressWithoutLiveWorker.length} In-Progress task(s) with no active worker (${inProgressWithoutLiveWorker.slice(0, 5).map((t) => t.taskKey).join(", ")})`,
-        detail: "The assigned worker threads finished or were archived without the task moving to In review, Done, or Blocked. Reconcile and wake the Lead so it can advance or close them.",
+        detail: "The assigned worker threads finished, were archived or went silent without the task moving to In review, Done, or Blocked. Reconcile and wake the Lead so it can advance or close them.",
         command: `bb factory reconcile ${factory.prefix} --notify-lead`,
         tone: "warn",
       });
@@ -3146,11 +3228,15 @@ export default async function plugin(bb: BbPluginApi) {
         openPrsAwaitingAction,
         blockedTasks,
         clearedBlockers,
+        quietAgents: quiet,
       },
       recommendedActions,
     };
   }
 
+  function describeQuiet(agents: QuietAgent[], state: QuietAgent["state"]): string {
+    return agents.filter((agent) => agent.state === state).map((agent) => describeQuietAgent(agent, Date.now())).join("; ") || "0";
+  }
   function formatDoctorReport(report: FactoryDoctorReport): string {
     const modeLabel =
       report.configuredMode === "auto"
@@ -3174,6 +3260,8 @@ export default async function plugin(bb: BbPluginApi) {
       `  Open PRs in flight:                ${report.boardHealth.openPrsAwaitingAction.length === 0 ? "0" : report.boardHealth.openPrsAwaitingAction.map((t) => `${t.taskKey} PR #${t.pr} (${t.summary})`).join("; ")}`,
       `  Blocked tasks:                     ${report.boardHealth.blockedTasks.length === 0 ? "0" : report.boardHealth.blockedTasks.map((t) => t.taskKey).join(", ")}`,
       `  Blocker cleared, not started:      ${report.boardHealth.clearedBlockers.length === 0 ? "0" : report.boardHealth.clearedBlockers.map(describeClearedBlocker).join("; ")}`,
+      `  Agents gone silent:                ${describeQuiet(report.boardHealth.quietAgents, "silent")}`,
+      `  Agents waiting for your answer:    ${describeQuiet(report.boardHealth.quietAgents, "waiting")}`,
       `  Marked as not stalled:             ${report.boardHealth.markedNotStalled.length === 0 ? "0" : report.boardHealth.markedNotStalled.map((t) => `${t.taskKey} (${t.kind})`).join(", ")}`,
       "",
       "Recommended Actions:",
@@ -7641,8 +7729,8 @@ ${findings}`;
   /** Replaces the factory's report. Something new shows again even if the last one was dismissed. */
   async function saveNightlyReport(prefix: string, report: Omit<NightlyReport, "dismissed">): Promise<void> {
     const previous = await readNightlyReport(prefix);
-    const findings = (value: Pick<NightlyReport, "stalled" | "readyPlans" | "clearedBlockers">) =>
-      JSON.stringify([value.stalled.map((t) => t.taskKey), value.readyPlans.map((t) => t.taskKey), value.clearedBlockers.map((t) => [t.taskKey, t.done, t.canceled])]);
+    const findings = (value: Pick<NightlyReport, "stalled" | "readyPlans" | "clearedBlockers" | "silentAgents">) =>
+      JSON.stringify([value.stalled.map((t) => t.taskKey), value.readyPlans.map((t) => t.taskKey), value.clearedBlockers.map((t) => [t.taskKey, t.done, t.canceled]), value.silentAgents.map(quietKey)]);
     const unchanged = previous !== null && findings(previous) === findings(report) && report.movedToDone.length === 0 && report.error === null;
     await bb.storage.kv.set(nightlyKey(prefix), { ...report, dismissed: unchanged && previous.dismissed });
     bb.realtime.publish(BOARD_CHANGED, { prefix });
@@ -7658,6 +7746,7 @@ ${findings}`;
       stalled: doctor.boardHealth.inProgressWithoutLiveWorker.map(pick),
       readyPlans: doctor.boardHealth.readyPlansAwaitingBuilder.map(pick),
       clearedBlockers: doctor.boardHealth.clearedBlockers,
+      silentAgents: doctor.boardHealth.quietAgents.filter((agent) => agent.state === "silent"),
       error: null,
     });
     await bb.storage.kv.delete(`nightly-findings:${factory.prefix}`);
@@ -7670,6 +7759,7 @@ ${findings}`;
     if (report.stalled.length > 0) lines.push(`  Stalled, no active worker: ${report.stalled.map((t) => `${t.taskKey} (${t.title})`).join(", ")}`);
     if (report.readyPlans.length > 0) lines.push(`  READY plans waiting for a Builder: ${report.readyPlans.map((t) => `${t.taskKey} (${t.title})`).join(", ")}`);
     if (report.clearedBlockers.length > 0) lines.push(`  Blocker cleared, waiting for your go: ${report.clearedBlockers.map(describeClearedBlocker).join("; ")}`);
+    if (report.silentAgents.length > 0) lines.push(`  Gone silent: ${report.silentAgents.map((agent) => describeQuietAgent(agent, report.at)).join("; ")}`);
     if (lines.length === 1) lines.push("  Nothing to report.");
     return lines.join("\n");
   }
@@ -7683,12 +7773,22 @@ ${findings}`;
       } catch (error) {
         bb.log.warn(`nightly check failed for ${factory.prefix}: ${String(error)}`);
         failed.push(factory.prefix);
-        await saveNightlyReport(factory.prefix, { at: new Date().toISOString(), movedToDone: [], stalled: [], readyPlans: [], clearedBlockers: [], error: String(error).slice(0, 300) }).catch(() => {});
+        await saveNightlyReport(factory.prefix, { at: new Date().toISOString(), movedToDone: [], stalled: [], readyPlans: [], clearedBlockers: [], silentAgents: [], error: String(error).slice(0, 300) }).catch(() => {});
       }
     }
     // One bad factory doesn't stop the rest; this makes the failure visible in `bb plugin list`.
     if (failed.length > 0) throw new Error(`Nightly check failed for ${failed.join(", ")}; see the plugin log.`);
   });
+
+  // ----- Quiet agents, during the day -----
+
+  const quietDismissedKey = (prefix: string) => `quiet-dismissed:${prefix}`;
+  const dismissedQuiet = async (prefix: string) => z.array(z.string()).catch([]).parse(await bb.storage.kv.get(quietDismissedKey(prefix)));
+  /** What the page shows: each silence and each question until the person hides that one. */
+  async function shownQuietAgents(factory: Factory): Promise<QuietAgent[]> {
+    const dismissed = await dismissedQuiet(factory.prefix);
+    return (await quietAgents(factory)).filter((agent) => !dismissed.includes(quietKey(agent)));
+  }
 
   // ----- RPC for the Factory page -----
 
@@ -7732,6 +7832,14 @@ ${findings}`;
         const dismissed = { ...report, dismissed: true };
         await bb.storage.kv.set(nightlyKey(key), dismissed);
         return dismissed;
+      }, () => null);
+    },
+    factory_quiet_agents: async ({ prefix }) => shownQuietAgents(await findFactory(prefix)),
+    factory_quiet_agents_dismiss: async ({ prefix, keys }, ctx) => {
+      return pageAction(ctx, "Only the Factory page can hide a quiet agent.", async () => {
+        const factory = await findFactory(prefix);
+        await bb.storage.kv.set(quietDismissedKey(factory.prefix), [...new Set([...(await dismissedQuiet(factory.prefix)), ...keys])].slice(-QUIET_DISMISSED_KEPT));
+        return shownQuietAgents(factory);
       }, () => null);
     },
     factory_runs: async ({ prefix, taskKey }) => runReport(await findFactory(prefix), taskKey),
