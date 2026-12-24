@@ -177,7 +177,8 @@ or `--before YYYY-MM-DD` to count only PRs opened in that window, for example to
 before and after a change.
 
 A nightly check updates the ledger, moves merged tasks to Done and looks for stalled
-work. It messages no agent; the person reads its findings on the Factory page or with
+work and for Backlog or To do tasks whose blocker has finished. Write a blocker in the
+task's description as `Depends on: APP-12`. The check messages no agent; the person reads its findings on the Factory page or with
 `bb factory nightly`. Mark a long-running coordination task, or one only the person can
 finish, with `bb factory task-kind APP-88 coordination|person` so it isn't reported.
 

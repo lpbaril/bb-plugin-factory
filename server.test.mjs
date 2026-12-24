@@ -710,6 +710,70 @@ test('a dismissed nightly report stays hidden until something changes', async t 
 
 const healthOf = async harness => (await harness.behavior.callRpc('factory_doctor', { prefix: 'TEST' })).boardHealth;
 
+const waiting = (key, status, description) => ({ ...boardTask(key, status), description });
+const clearedKeys = async harness => (await healthOf(harness)).clearedBlockers.map(task => task.taskKey);
+
+test('a waiting task is flagged only once every blocker it clearly names has finished', async t => {
+  const pr = { number: 1, taskKey: 'TEST-2', url: 'https://example.org/1', headSha: 'abc', branch: 'b', state: 'merged', isDraft: false, deep: false, readyRequested: false, openedAt: '', scans: [], reviews: [] };
+  const tasks = [
+    boardTask('TEST-1', 'done'), boardTask('TEST-2', 'in_review'), boardTask('TEST-3', 'in_progress'),
+    waiting('TEST-10', 'backlog', 'Depends on: TEST-1, TEST-2.'),
+    waiting('TEST-11', 'todo', '**Blocked by:** `test-1` and TEST-2'),
+    waiting('TEST-12', 'todo', 'Start after TEST-1.\n\nWait for TEST-1 again.'),
+    waiting('TEST-20', 'todo', 'Depends on TEST-1, and TEST-3'),
+    waiting('TEST-21', 'todo', 'Depends on TEST-1. Also waits for TEST-3.'),
+    waiting('TEST-22', 'todo', 'Follow-up after TEST-1, once TEST-1 ships. Same as TEST-1.'),
+    waiting('TEST-23', 'todo', 'Depends on TEST-999'),
+    waiting('TEST-24', 'todo', 'Depends on TEST-24 and OTHER-1'),
+    waiting('TEST-25', 'in_progress', 'Depends on TEST-1'),
+    waiting('TEST-26', 'done', 'Depends on TEST-1'),
+    waiting('TEST-27', 'todo', 'Depends on TEST-1'),
+    waiting('TEST-28', 'todo', 'Depends on TEST-1'),
+  ];
+  const agents = [
+    { threadId: 'thr_busy', role: 'plan', taskKey: 'TEST-27', providerId: 'codex', createdAt: '', pr: null },
+    { threadId: 'thr_idle', role: 'plan', taskKey: 'TEST-12', providerId: 'codex', createdAt: '', pr: null },
+  ];
+  const threads = { get: async ({ threadId }) => makeThreadResponse({ id: threadId, status: threadId === 'thr_busy' ? 'active' : 'idle' }) };
+  const { harness } = await nightlyFixture(t, () => tasks, { prs: [pr], agents, taskKinds: { 'TEST-28': 'person' } }, { threads });
+  assert.deepEqual(await clearedKeys(harness), ['TEST-10', 'TEST-11', 'TEST-12']);
+  assert.deepEqual((await healthOf(harness)).clearedBlockers[0], { taskKey: 'TEST-10', title: 'TEST-10', done: ['TEST-1', 'TEST-2'], canceled: [] });
+});
+
+test('a canceled blocker is reported as canceled, for the person to decide', async t => {
+  const tasks = [boardTask('TEST-1', 'done'), boardTask('TEST-2', 'canceled'), waiting('TEST-3', 'todo', 'Depends on: TEST-1, TEST-2')];
+  const { harness, messages } = await nightlyFixture(t, () => tasks);
+  await harness.runSchedule('nightly-check');
+  assert.deepEqual((await nightly(harness)).clearedBlockers, [{ taskKey: 'TEST-3', title: 'TEST-3', done: ['TEST-1'], canceled: ['TEST-2'] }]);
+  assert.match((await harness.behavior.runCli(['nightly', 'TEST'])).stdout, /Blocker cleared, waiting for your go: TEST-3 \(TEST-3\): TEST-1 finished; TEST-2 canceled, so check it still makes sense/);
+  const doctor = await harness.behavior.callRpc('factory_doctor', { prefix: 'TEST' });
+  assert.equal(doctor.recommendedActions.find(action => action.id === 'cleared-blockers').command, null);
+  assert.equal(messages.length, 0);
+});
+
+test('a nightly report saved before the blocker check still loads', async t => {
+  const { bb, harness } = await nightlyFixture(t, () => []);
+  await bb.storage.kv.set('nightly-report:TEST', { at: '2026-12-01T03:00:00.000Z', movedToDone: ['TEST-1'], stalled: [], readyPlans: [], error: null, dismissed: false });
+  const report = await nightly(harness);
+  assert.deepEqual([report.movedToDone, report.clearedBlockers], [['TEST-1'], []]);
+});
+
+test('a dismissed cleared blocker stays hidden until another one clears', async t => {
+  let tasks = [boardTask('TEST-1', 'done'), waiting('TEST-2', 'todo', 'Depends on: TEST-1'), waiting('TEST-3', 'todo', 'Depends on: TEST-4'), boardTask('TEST-4', 'todo')];
+  const { harness, messages, moved } = await nightlyFixture(t, () => tasks);
+  await harness.runSchedule('nightly-check');
+  await harness.behavior.callRpc('factory_nightly_dismiss', { prefix: 'TEST' });
+  await harness.runSchedule('nightly-check');
+  assert.equal((await nightly(harness)).dismissed, true);
+  tasks = tasks.map(task => task.key === 'TEST-4' ? boardTask('TEST-4', 'done') : task);
+  await harness.runSchedule('nightly-check');
+  const report = await nightly(harness);
+  assert.equal(report.dismissed, false);
+  assert.deepEqual(report.clearedBlockers.map(task => task.taskKey), ['TEST-2', 'TEST-3']);
+  assert.equal(messages.length, 0);
+  assert.deepEqual(moved, [], 'nothing is started');
+});
+
 test('tasks with no agents or only a Planner are not stalled; a quiet worker is', async t => {
   const agents = [
     { threadId: 'thr_plan', role: 'plan', taskKey: 'TEST-2', providerId: 'codex', createdAt: '', pr: null },
