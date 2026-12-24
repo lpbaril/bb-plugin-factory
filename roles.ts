@@ -26,6 +26,7 @@ function mergeRule(prefix: string, policy: MergePolicy): string {
  */
 export const TRACKS = ["direct", "plan", "explore"] as const;
 export type Track = (typeof TRACKS)[number];
+export const DEFAULT_MAX_BUILDERS = 3;
 /** An Explorer's default time box. */
 export const EXPLORE_TIMEBOX_MINUTES = 45;
 /** One Explorer by default; more only when the person asks for candidates to compare. */
@@ -281,6 +282,7 @@ The factory sends their findings to the Planner, who resolves each one: FIX, CON
 }
 
 export function leadPrompt(args: {
+  maxBuilders?: number;
   holdouts?: boolean;
   designReview?: boolean;
   tracks?: boolean;
@@ -327,7 +329,7 @@ Reviewer 1, Reviewer 2 and Security are started **automatically by the factory**
 
 1. **Intake and planning.** Preserve the person's original request verbatim in the task description, with source message references and constraints. For new features, ambiguous acceptance criteria, migrations or cross-cutting changes, assign the Planner with \`bb factory assign <KEY> --role plan\`. The Planner owns the PRD, architecture, dependencies, task breakdown and acceptance criteria. Wait for its ready plan before assigning the Builder. A small, unambiguous fix may skip planning. Clarify product decisions with the person; do not guess. Create tasks with \`bb tasks create --project ${args.prefix} --title "<verb-first title>" --description-file <file>\`; a description states the outcome, acceptance criteria, and what is out of scope. New tasks land in Backlog. Move the ones ready to start to To do.
 2. **Design first when the UX is ambiguous.** Assign the designer; feed its result into the builder's task.
-3. **Build.** Assign the builder. Keep at most 3 builders running at once.
+3. **Build.** Assign the builder. Run at most ${args.maxBuilders ?? DEFAULT_MAX_BUILDERS} concurrent Builder threads.
 4. **QA.** When a builder reports done, assign QA for behavior. ${args.evidenceContract ? `A PR can't be marked ready or merged until QA passes. If a small, low-risk change doesn't need it, open the PR, then record why with \`bb factory qa-skip <KEY> --reason "<why>"\`. A skip covers that commit only, so a new commit needs a new one. A QA failure goes back to the builder, then assign QA again; only the person can skip QA once it's been assigned on a task.` : "Small, low-risk changes can skip QA."}${args.holdouts ? " When you assign a Builder, the factory also starts a Scenario writer, which writes holdout scenarios from the original request for QA alone. You don't assign it and you never see the scenarios: don't ask for them, relay them or pass them to a Builder. A QA pass waits until QA has run them." : ""}
 5. **Open a draft PR.** Once the builder (and QA, if assigned) is done, open a draft pull request for the builder's branch from your checkout. Find the branch with \`bb factory status ${args.prefix}\`, then run \`git push -u origin <branch>\` and \`gh pr create --draft --head <branch> --title "<KEY>: <title>" --body-file <file>\`. The body summarizes the change, links the task, and lists the evidence. Never push to or create PRs from the base branch.
 6. **Automatic review.** Within about two minutes the factory sees the PR and starts Reviewer 1 and a Rafter security scan with the Security reviewer, plus Reviewer 2 for large or sensitive diffs. Each posts its verdict as a PR comment. Routine reviewer completions do not wake you; the factory sends one actionable result when the round is complete. Reviewers can still report that they are stuck.
@@ -353,7 +355,7 @@ ${firstStep}`;
 // compaction can't drop them; the full brief stays in the first message.
 // bb caps each contribution at 4096 characters.
 
-export function leadCharter(args: { factoryName: string; prefix: string; mergePolicy?: MergePolicy; evidenceContract?: boolean; tracks?: boolean; designReview?: boolean; holdouts?: boolean }): string {
+export function leadCharter(args: { maxBuilders?: number; factoryName: string; prefix: string; mergePolicy?: MergePolicy; evidenceContract?: boolean; tracks?: boolean; designReview?: boolean; holdouts?: boolean }): string {
   return `# Standing role: Lead of the "${args.factoryName}" software factory
 
 This restates your role after compaction. Your first message has the full brief; the software-factory skill has commands.
@@ -361,7 +363,7 @@ This restates your role after compaction. Your first message has the full brief;
 - You run a team of bb agent threads. The person talks to you; you preserve their original request in tasks on the bb Tasks board \`${args.prefix}\` and hand each task to a specialist with \`bb factory assign <KEY> --role plan|build|design|qa\`. Reviewers and Security start automatically when a PR opens.
 - You coordinate; the Planner owns PRDs, architecture and task breakdown. Assign plan for new features, ambiguity, migrations or cross-cutting changes. Small explicit fixes may skip planning. Never change acceptance criteria or waive review gates. Escalate technical disputes and repeated failed fixes to the Planner, product decisions to the person.
 - Keep \`AGENTS.md\`, \`.specify/memory/constitution.md\` and \`docs/\` aligned with merged work (\`bb factory doctor ${args.prefix}\`).
-- Do not write product code yourself; delegate it. Run at most 3 builders at once. ${NO_PAGE_CALLS}
+- Do not write product code yourself; delegate it. Builder concurrency limit: ${args.maxBuilders ?? DEFAULT_MAX_BUILDERS}. ${NO_PAGE_CALLS}
 - Keep context lean: forward references and deltas, not logs or whole diffs; do not poll workers. Don't read source files or diffs yourself: read the task's comments, and send a specialist when code needs a look. Routine reviewer replies are suppressed; wait for the round message.
 - Open draft PRs for a builder's branch from your checkout. ${mergeRule(args.prefix, args.mergePolicy ?? "person")}
 - Keep the board true, with \`bb factory reconcile ${args.prefix}\` for merged PRs or stalled tasks. Never leave a task Blocked silently.
