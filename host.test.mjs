@@ -136,7 +136,7 @@ test('clearing a finished worktree runs the committed teardown hook and deletes 
   process.env.FACTORY_TEST_SECRET = 'secret';
   t.after(() => { delete process.env.FACTORY_TEST_SECRET; });
   const clear = (worktreePath) => hostEntry.handlers.clear_worktree_caches({ projectPath: dir, worktreePath }, { signal: new AbortController().signal });
-  assert.deepEqual(await clear(worktree), { teardown: 0, cleaned: true, error: null });
+  assert.deepEqual(await clear(worktree), { teardown: 0, cleaned: true, gone: false, error: null });
   await assert.rejects(readFile(join(worktree, 'build', 'out.o')), 'ignored build output goes');
   await assert.rejects(readFile(join(outside, 'cache')), 'the hook freed its cache outside the worktree');
   await assert.rejects(readFile(join(outside, 'edited-hook-ran')), 'only the committed hook runs');
@@ -147,6 +147,12 @@ test('clearing a finished worktree runs the committed teardown hook and deletes 
   assert.equal(refused.cleaned, false);
   assert.match(refused.error, /project's own checkout/);
   assert.equal(await readFile(join(dir, 'build', 'out.o'), 'utf8'), 'x', 'the project checkout is never cleaned');
+  const vanished = await clear(join(dir, '..', 'no-such-worktree'));
+  assert.equal(vanished.gone, true, 'a worktree already removed from disk has nothing to clear');
+  const stray = await mkdtemp(join(tmpdir(), 'factory-stray-'));
+  t.after(() => rm(stray, { recursive: true, force: true }));
+  assert.equal((await clear(stray)).gone, true, 'nor does a folder that is no longer a git worktree');
+  assert.equal(refused.gone, false, 'the project checkout is refused, not gone');
   const other = await repo(t);
   assert.match((await hostEntry.handlers.clear_worktree_caches({ projectPath: other, worktreePath: worktree }, { signal: new AbortController().signal })).error, /isn't a worktree of/);
 });
