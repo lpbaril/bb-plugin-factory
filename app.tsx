@@ -36,6 +36,7 @@ import type {
   TokenProfile,
   rpcContract,
 } from "./server";
+import { describeClearedBlocker } from "./blockers";
 import type { RepoInspection } from "./host-contract";
 import { DESIGN_LENS_LABELS, MERGE_POLICIES, ROLES, TRACKS, WORKER_ROLE_IDS, type AssignableRoleId, type ProjectMode, type Track } from "./roles";
 import { ROSTER_PRESETS, ROSTER_PRESET_LABELS, ROSTER_PRESET_NOTES, rosterWarnings, showExec, type RosterPreset } from "./roster";
@@ -1033,6 +1034,7 @@ function NightlyNotice({ prefix }: { prefix: string }) {
     report.movedToDone.length === 0 ? null : `Moved to Done: ${report.movedToDone.join(", ")}`,
     report.stalled.length === 0 ? null : `Stalled, no active worker: ${report.stalled.map((task) => `${task.taskKey} (${task.title})`).join(", ")}`,
     report.readyPlans.length === 0 ? null : `READY plans waiting for a Builder: ${report.readyPlans.map((task) => `${task.taskKey} (${task.title})`).join(", ")}`,
+    report.clearedBlockers.length === 0 ? null : `Blocker cleared, waiting for your go: ${report.clearedBlockers.map(describeClearedBlocker).join("; ")}`,
   ].filter((line) => line !== null);
   if (lines.length === 0) return null;
   return (
@@ -2097,6 +2099,14 @@ function AlignmentDialog({
                     .map((t) => `${t.taskKey} (${t.title})`)
                     .join(", ")}
                 </span>
+              )}
+            </div>
+            <div>
+              <span className="font-medium">Blocker cleared, waiting for your go: </span>
+              {doctor.boardHealth.clearedBlockers.length === 0 ? (
+                <span className="text-muted-foreground">None</span>
+              ) : (
+                <span>{doctor.boardHealth.clearedBlockers.map(describeClearedBlocker).join("; ")}</span>
               )}
             </div>
             <div>

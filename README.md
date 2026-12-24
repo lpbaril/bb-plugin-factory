@@ -576,13 +576,19 @@ it. The rule never reaches the repository without that PR.
 ## Nightly check
 
 At 3:00 server time, for each factory that isn't archived, Factory reads new turns
-into the ledger, moves tasks with merged PRs to Done, and looks for stalled tasks
-and READY plans waiting for a Builder. It runs only while bb is running, and a
-failure also shows in `bb plugin list`.
+into the ledger, moves tasks with merged PRs to Done, and looks for stalled tasks,
+READY plans waiting for a Builder and tasks whose blocker has cleared. It runs only
+while bb is running, and a failure also shows in `bb plugin list`.
 
 **It never messages an agent**, so nothing starts while nobody is watching. Findings
 wait for you in a notice on the Factory page and in `bb factory nightly [APP]`.
 Dismissing the notice keeps it hidden until a later run finds something different.
+
+A Backlog or To do task shows as "Blocker cleared, waiting for your go" once every task
+it waits for is Done or has a merged PR. Factory reads blockers from the description,
+and only from clear wording: `Depends on: APP-12, APP-13`, or "Blocked by", "Wait for"
+or "Start after" followed by the key. If a blocker was canceled, the notice says so, and
+you decide whether the task still makes sense. Nothing starts until you say so.
 
 A task counts as stalled only if a worker other than the Planner was assigned. A task
 with no agents is treated as yours, and one with only a Planner as coordination. A

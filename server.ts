@@ -17,6 +17,7 @@ import {
   type PluginTurnFailedEvent,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { blockerKeys, describeClearedBlocker } from "./blockers";
 import { hostContract, isDisposableBranch, repoInspectionSchema, type RepoInspection } from "./host-contract";
 import { createFactoryStorage } from "./factory-storage";
 import {
@@ -109,6 +110,9 @@ const taskSchema = z.object({
   labelIds: z.array(z.string()),
 });
 type Task = z.infer<typeof taskSchema>;
+
+/** A Backlog or To do task whose description names blockers that have all finished. */
+const clearedBlockerSchema = z.object({ taskKey: z.string(), title: z.string(), done: z.array(z.string()), canceled: z.array(z.string()) });
 
 const taskResultSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), task: taskSchema }),
@@ -1609,6 +1613,7 @@ export const factoryDoctorSchema = z.object({
       z.object({ taskKey: z.string(), title: z.string(), pr: z.number(), isDraft: z.boolean(), summary: z.string() }),
     ),
     blockedTasks: z.array(z.object({ taskKey: z.string(), title: z.string() })),
+    clearedBlockers: z.array(clearedBlockerSchema),
   }),
   recommendedActions: z.array(
     z.object({
@@ -1716,6 +1721,8 @@ const nightlyReportSchema = z.object({
   movedToDone: z.array(z.string()),
   stalled: z.array(z.object({ taskKey: z.string(), title: z.string() })),
   readyPlans: z.array(z.object({ taskKey: z.string(), title: z.string() })),
+  /** Defaults to none, so reports saved before this check still load. */
+  clearedBlockers: z.array(clearedBlockerSchema).default([]),
   error: z.string().nullable(),
   /** The person has read it. A later run stays read only if it finds exactly the same things. */
   dismissed: z.boolean(),
@@ -2176,7 +2183,7 @@ export default async function plugin(bb: BbPluginApi) {
       type: "boolean",
       label: "Run a nightly check",
       description:
-        "At 3:00 server time, update the run ledger, move tasks with merged PRs to Done, and look for stalled tasks and READY plans waiting for a Builder. It never messages an agent: findings wait for you on the Factory page and in `bb factory nightly`.",
+        "At 3:00 server time, update the run ledger, move tasks with merged PRs to Done, and look for stalled tasks, READY plans waiting for a Builder and tasks whose blocker has cleared. It never messages an agent: findings wait for you on the Factory page and in `bb factory nightly`.",
       default: true,
     },
     superviseAgents: {
@@ -2902,7 +2909,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function computeDoctorReport(factory: Factory, preloadedTasks?: Task[]): Promise<FactoryDoctorReport> {
     const inspected = await inspectProjectRepo(factory);
-    const allTasks = (preloadedTasks ?? (await listTasks(factory))).filter((task) => task.status !== "canceled");
+    const boardTasks = preloadedTasks ?? (await listTasks(factory));
+    const allTasks = boardTasks.filter((task) => task.status !== "canceled");
     const hasHistory = allTasks.length > 5 || factory.prs.length > 0;
     const detectedMode: "greenfield" | "brownfield" =
       inspected.detectedMode === "brownfield" || hasHistory ? "brownfield" : "greenfield";
@@ -2915,6 +2923,24 @@ export default async function plugin(bb: BbPluginApi) {
     const openPrsAwaitingAction: FactoryDoctorReport["boardHealth"]["openPrsAwaitingAction"] = [];
     const blockedTasks: FactoryDoctorReport["boardHealth"]["blockedTasks"] = [];
     const markedNotStalled: FactoryDoctorReport["boardHealth"]["markedNotStalled"] = [];
+    const clearedBlockers: FactoryDoctorReport["boardHealth"]["clearedBlockers"] = [];
+    const tasksByKey = new Map(boardTasks.map((task) => [task.key, task]));
+    // Agents the factory starts itself (design reviewers, the Scenario writer, the shadow) neither keep a task alive nor own it.
+    const agentsOf = (taskKey: string) => factory.agents.filter((agent) => agent.taskKey === taskKey && agent.role !== "lead" && !ROLES[agent.role].factoryStarted);
+    const anyAgentActive = async (agents: Factory["agents"]) => {
+      for (const agent of agents) {
+        const thread = await bb.sdk.threads.get({ threadId: agent.threadId }).catch(() => null);
+        if (
+          thread !== null &&
+          thread.archivedAt === null &&
+          thread.deletedAt === null &&
+          (thread.status === "active" || thread.status === "starting" || thread.status === "pending")
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     for (const task of allTasks) {
       const isBlocked = task.labelIds.includes(factory.blockedLabelId) && task.status !== "done";
@@ -2963,6 +2989,15 @@ export default async function plugin(bb: BbPluginApi) {
         if (task.status !== "done") markedNotStalled.push({ taskKey: task.key, kind });
         continue;
       }
+      if ((task.status === "backlog" || task.status === "todo") && pr?.state !== "open") {
+        const blockers = blockerKeys(task.description, task.key);
+        const done = blockers.filter((key) => tasksByKey.get(key)?.status === "done" || latestPr(factory, key)?.state === "merged");
+        const canceled = blockers.filter((key) => !done.includes(key) && tasksByKey.get(key)?.status === "canceled");
+        // A key that isn't on the board can't be shown finished, so it holds the task back like an open one.
+        if (blockers.length > 0 && done.length + canceled.length === blockers.length && !(await anyAgentActive(agentsOf(task.key)))) {
+          clearedBlockers.push({ taskKey: task.key, title: task.title, done, canceled });
+        }
+      }
       const plan = factory.plans.find((entry) => entry.taskKey === task.key);
       const hasBuilder = factory.agents.some((agent) => agent.taskKey === task.key && agent.role === "build");
       // Only a plan a Builder could start on: design review and the person's answers come first.
@@ -2975,21 +3010,8 @@ export default async function plugin(bb: BbPluginApi) {
         });
       }
       if (task.status === "in_progress" && !isBlocked) {
-        // Agents the factory starts itself (design reviewers, the Scenario writer, the shadow) neither keep a task alive nor own it.
-        const taskAgents = factory.agents.filter((agent) => agent.taskKey === task.key && agent.role !== "lead" && !ROLES[agent.role].factoryStarted);
-        let anyActive = false;
-        for (const agent of taskAgents) {
-          const thread = await bb.sdk.threads.get({ threadId: agent.threadId }).catch(() => null);
-          if (
-            thread !== null &&
-            thread.archivedAt === null &&
-            thread.deletedAt === null &&
-            (thread.status === "active" || thread.status === "starting" || thread.status === "pending")
-          ) {
-            anyActive = true;
-            break;
-          }
-        }
+        const taskAgents = agentsOf(task.key);
+        const anyActive = await anyAgentActive(taskAgents);
         // Nobody assigned means the person owns it. A Planner alone means coordination,
         // or a plan the READY list above already reports; neither is a worker gone quiet.
         // An Explorer isn't one either: the exploration watch covers its time box, and after its report the
@@ -3048,6 +3070,16 @@ export default async function plugin(bb: BbPluginApi) {
         title: `${readyPlansAwaitingBuilder.length} task(s) have a READY plan awaiting Builder dispatch (${readyPlansAwaitingBuilder.map((t) => t.taskKey).join(", ")})`,
         detail: "The Planner signed off on a READY plan comment, or finished a coordination plan, and the Lead can now dispatch Builders or close the planning task.",
         command: `bb factory assign ${readyPlansAwaitingBuilder[0]!.taskKey} --role build`,
+        tone: "info",
+      });
+    }
+
+    if (clearedBlockers.length > 0) {
+      recommendedActions.push({
+        id: "cleared-blockers",
+        title: `${clearedBlockers.length} task(s) no longer wait on another task (${clearedBlockers.map((t) => t.taskKey).join(", ")})`,
+        detail: `Nothing starts on its own: tell the Lead which to start. ${clearedBlockers.map(describeClearedBlocker).join("; ")}.`,
+        command: null,
         tone: "info",
       });
     }
@@ -3113,6 +3145,7 @@ export default async function plugin(bb: BbPluginApi) {
         markedNotStalled,
         openPrsAwaitingAction,
         blockedTasks,
+        clearedBlockers,
       },
       recommendedActions,
     };
@@ -3140,6 +3173,7 @@ export default async function plugin(bb: BbPluginApi) {
       `  READY plans awaiting Builder:      ${report.boardHealth.readyPlansAwaitingBuilder.length === 0 ? "0" : report.boardHealth.readyPlansAwaitingBuilder.map((t) => `${t.taskKey} (comment ${t.commentId})`).join(", ")}`,
       `  Open PRs in flight:                ${report.boardHealth.openPrsAwaitingAction.length === 0 ? "0" : report.boardHealth.openPrsAwaitingAction.map((t) => `${t.taskKey} PR #${t.pr} (${t.summary})`).join("; ")}`,
       `  Blocked tasks:                     ${report.boardHealth.blockedTasks.length === 0 ? "0" : report.boardHealth.blockedTasks.map((t) => t.taskKey).join(", ")}`,
+      `  Blocker cleared, not started:      ${report.boardHealth.clearedBlockers.length === 0 ? "0" : report.boardHealth.clearedBlockers.map(describeClearedBlocker).join("; ")}`,
       `  Marked as not stalled:             ${report.boardHealth.markedNotStalled.length === 0 ? "0" : report.boardHealth.markedNotStalled.map((t) => `${t.taskKey} (${t.kind})`).join(", ")}`,
       "",
       "Recommended Actions:",
@@ -7607,7 +7641,8 @@ ${findings}`;
   /** Replaces the factory's report. Something new shows again even if the last one was dismissed. */
   async function saveNightlyReport(prefix: string, report: Omit<NightlyReport, "dismissed">): Promise<void> {
     const previous = await readNightlyReport(prefix);
-    const findings = (value: Pick<NightlyReport, "stalled" | "readyPlans">) => JSON.stringify([value.stalled.map((t) => t.taskKey), value.readyPlans.map((t) => t.taskKey)]);
+    const findings = (value: Pick<NightlyReport, "stalled" | "readyPlans" | "clearedBlockers">) =>
+      JSON.stringify([value.stalled.map((t) => t.taskKey), value.readyPlans.map((t) => t.taskKey), value.clearedBlockers.map((t) => [t.taskKey, t.done, t.canceled])]);
     const unchanged = previous !== null && findings(previous) === findings(report) && report.movedToDone.length === 0 && report.error === null;
     await bb.storage.kv.set(nightlyKey(prefix), { ...report, dismissed: unchanged && previous.dismissed });
     bb.realtime.publish(BOARD_CHANGED, { prefix });
@@ -7622,6 +7657,7 @@ ${findings}`;
       movedToDone: reconciledMoveToDone,
       stalled: doctor.boardHealth.inProgressWithoutLiveWorker.map(pick),
       readyPlans: doctor.boardHealth.readyPlansAwaitingBuilder.map(pick),
+      clearedBlockers: doctor.boardHealth.clearedBlockers,
       error: null,
     });
     await bb.storage.kv.delete(`nightly-findings:${factory.prefix}`);
@@ -7633,6 +7669,7 @@ ${findings}`;
     if (report.movedToDone.length > 0) lines.push(`  Moved to Done: ${report.movedToDone.join(", ")}`);
     if (report.stalled.length > 0) lines.push(`  Stalled, no active worker: ${report.stalled.map((t) => `${t.taskKey} (${t.title})`).join(", ")}`);
     if (report.readyPlans.length > 0) lines.push(`  READY plans waiting for a Builder: ${report.readyPlans.map((t) => `${t.taskKey} (${t.title})`).join(", ")}`);
+    if (report.clearedBlockers.length > 0) lines.push(`  Blocker cleared, waiting for your go: ${report.clearedBlockers.map(describeClearedBlocker).join("; ")}`);
     if (lines.length === 1) lines.push("  Nothing to report.");
     return lines.join("\n");
   }
@@ -7646,7 +7683,7 @@ ${findings}`;
       } catch (error) {
         bb.log.warn(`nightly check failed for ${factory.prefix}: ${String(error)}`);
         failed.push(factory.prefix);
-        await saveNightlyReport(factory.prefix, { at: new Date().toISOString(), movedToDone: [], stalled: [], readyPlans: [], error: String(error).slice(0, 300) }).catch(() => {});
+        await saveNightlyReport(factory.prefix, { at: new Date().toISOString(), movedToDone: [], stalled: [], readyPlans: [], clearedBlockers: [], error: String(error).slice(0, 300) }).catch(() => {});
       }
     }
     // One bad factory doesn't stop the rest; this makes the failure visible in `bb plugin list`.
@@ -8674,7 +8711,7 @@ ${findings}`;
           },
         }),
         nightly: cliCommand({
-          summary: "Show the latest nightly check: tasks moved to Done, stalled tasks and READY plans waiting for a Builder",
+          summary: "Show the latest nightly check: tasks moved to Done, stalled tasks, READY plans waiting for a Builder and tasks whose blocker has cleared",
           positionals: [{ name: "factory", description: "Factory prefix; defaults to every active factory" }],
           options: { json },
           async run(input) {
