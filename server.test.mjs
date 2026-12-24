@@ -2550,6 +2550,7 @@ test('PR reviewers read CI results instead of rerunning suites, and keep their r
       assert.match(text, /Don't rerun what CI and QA already run/, role);
       assert.match(text, /Never the whole suite, a full build, a container image or a dev server/, role);
       assert.match(text, /Don't start a command you'd have to poll in the background/, role);
+      assert.ok(text.includes('`setsid -w timeout 300 <command> </dev/null 2>&1 | tail -n 60`'), `${role}: a command can't freeze on the terminal along with its time limit`);
       assert.match(text, /Reproduce the one failing test locally in a loop instead/, role);
     }
     if (role !== 'shadow') assert.match(brief(role), /a CI check that passed on the PR's head commit is fresh evidence that its tests pass/, `${role}: the evidence contract agrees`);

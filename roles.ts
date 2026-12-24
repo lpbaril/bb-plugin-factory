@@ -391,7 +391,7 @@ const REVIEW_LESSONS = `- If a check (a type, lint rule or test) or a repository
  * for every step again: each long command it backgrounds and polls re-reads the whole context.
  */
 const REVIEW_RUNS = `- Don't rerun what CI and QA already run. Read the PR's checks with \`gh pr checks <number>\`: a check that passed on the PR's head commit is your evidence that its tests pass. Run a command only to prove or rule out one finding, and run the narrowest thing that does it: one test, one file or one function. Never the whole suite, a full build, a container image or a dev server. If a check is failing, pending or missing (a draft PR may run only part of CI), say which in your review instead of reproducing the job: QA runs the product, and the full CI runs when the PR is marked ready.
-- Keep runs short and in the foreground: \`timeout 300 <command> 2>&1 | tail -n 60\`. Don't start a command you'd have to poll in the background.
+- Keep runs short and in the foreground, off the terminal: \`setsid -w timeout 300 <command> </dev/null 2>&1 | tail -n 60\`. A command that touches the terminal under plain \`timeout\` can freeze together with its time limit, and you then wait for hours. If \`setsid\` isn't installed, leave it out and keep \`</dev/null\`. Don't start a command you'd have to poll in the background.
 - Never re-run CI jobs to probe a flaky result (\`gh run rerun\`); a re-run spends the owner's CI minutes. Reproduce the one failing test locally in a loop instead.`;
 const REVIEW_RUNS_REMINDER = "Trust passing CI checks on the head commit; run only the narrowest command that proves a finding.";
 const REVIEW_LESSONS_REMINDER = "Record a blocking finding a repo rule would have prevented with `bb factory lesson`.";
