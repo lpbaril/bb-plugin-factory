@@ -603,9 +603,13 @@ export function holdsPlan(round: Partial<Pick<DesignRound, "fixCheck">>, finding
   return finding.severity === "blocker" || (finding.severity === "major" && (round.fixCheck !== true || finding.resolution?.as === "escalate"));
 }
 
-/** The Majors a review's fix checks left for the Builder: those the Planner neither fixed, contested nor escalated. */
+/**
+ * The Majors a review's fix checks leave for the Builder. None held the plan, so nothing checked how the
+ * Planner settled them: a "fix" may have no newer plan behind it. All go along with the Planner's note,
+ * except where the person decided to keep the plan as it is.
+ */
 export function carriedFindings(review: readonly Pick<DesignRound, "fixCheck" | "findings">[]): DesignFinding[] {
-  return review.flatMap((round) => (round.fixCheck ? round.findings.filter((finding) => finding.severity === "major" && finding.resolution === null) : []));
+  return review.flatMap((round) => (round.fixCheck ? round.findings.filter((finding) => finding.severity === "major" && finding.decision?.choice !== "keep") : []));
 }
 
 /** The carried Majors that go with a task's current plan. A newer READY plan gets its own review, so it has none yet. */
@@ -3950,7 +3954,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (round.sentToPlannerAt === null && plan !== undefined) {
       const blocking = round.findings.filter((finding) => holdsPlan(round, finding));
       const majors = round.fixCheck ? round.findings.filter((finding) => finding.severity === "major" && !holdsPlan(round, finding)) : [];
-      const sent = await tellThread(plan.threadId, `[factory] Design review round ${number} of ${taskKey} found ${blocking.length} ${mustResolve} finding${blocking.length === 1 ? "" : "s"}${majors.length > 0 ? `, ${majors.length} Major${majors.length === 1 ? "" : "s"} that ${majors.length === 1 ? "doesn't" : "don't"} hold the plan` : ""}${nits.length > 0 ? ` and ${nits.length} Nit${nits.length === 1 ? "" : "s"}` : ""}. The reviewers' comments have the details. Resolve each ${round.fixCheck ? "Blocker" : "Blocker and Major"} with \`bb factory design-resolve ${taskKey} --finding <id> --as fix|contest|escalate|decline --note "<why>"\`; ${round.fixCheck ? "a Major you don't resolve goes to the Builder with the plan, and " : ""}Nits are optional.\n\n${round.findings.map(findingLine).join("\n")}\n\nAfter any fix, post a new complete READY plan and run \`bb factory plan-ready ${taskKey} --comment <id>\` again.`);
+      const sent = await tellThread(plan.threadId, `[factory] Design review round ${number} of ${taskKey} found ${blocking.length} ${mustResolve} finding${blocking.length === 1 ? "" : "s"}${majors.length > 0 ? `, ${majors.length} Major${majors.length === 1 ? "" : "s"} that ${majors.length === 1 ? "doesn't" : "don't"} hold the plan` : ""}${nits.length > 0 ? ` and ${nits.length} Nit${nits.length === 1 ? "" : "s"}` : ""}. The reviewers' comments have the details. Resolve each ${round.fixCheck ? "Blocker" : "Blocker and Major"} with \`bb factory design-resolve ${taskKey} --finding <id> --as fix|contest|escalate|decline --note "<why>"\`; ${round.fixCheck ? "Majors go to the Builder with the plan and any note you give, and " : ""}Nits are optional.\n\n${round.findings.map(findingLine).join("\n")}\n\nAfter any fix, post a new complete READY plan and run \`bb factory plan-ready ${taskKey} --comment <id>\` again.`);
       if (sent) await updateDesignRound(prefix, taskKey, number, (target) => { target.sentToPlannerAt = new Date().toISOString(); });
       else await tellLead(factory, `[factory] Design review round ${number} of ${taskKey} has findings for the Planner, but its thread ${plan.threadId} can't be reached. Assign the Planner again: the new one reads the findings from the task and resolves them.`);
     }
@@ -3977,6 +3981,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (as === "contest" && finding.lens === "comprehension") throw new PluginCliError("A Comprehension finding can't be contested: if a fresh reader got it wrong, the plan isn't clear enough. Fix it, or escalate it.", { code: "design_contest_comprehension" });
       if ((as === "contest" || as === "escalate") && note.trim().length < 10) {
         throw new PluginCliError(as === "contest" ? "A contest needs its evidence in --note: the file and symbol, or the plan's own words." : "An escalation needs --note to say what only the person knows.", { code: "design_resolution_note" });
+      }
+      // In a fix check a Major only holds the plan while it's escalated, so changing it would drop the person's answer.
+      if (round.fixCheck && finding.decision !== null) {
+        throw new PluginCliError(`The person already answered ${findingId}: ${finding.decision.choice === "keep" ? "keep the plan as it is" : "fix it, in a new READY plan"}.`, { code: "design_finding_decided" });
       }
       const at = new Date().toISOString();
       let saved: DesignFinding | null = null;
@@ -9207,7 +9215,7 @@ ${findings}`;
             if (document === undefined) throw new PluginCliError(`${task.key}'s plan comment ${plan.commentId} is gone.`, { code: "plan_missing" });
             const carried = planCarried(plan);
             if (carried.length === 0) return { exitCode: 0, stdout: document.body };
-            return { exitCode: 0, stdout: `${document.body.trimEnd()}\n\n---\n\n## Carried from design review (added by the factory, not the Planner)\n\nThe plan passed with these Majors open. Builder: settle each one in the code or a test, or say in your report why it doesn't apply; a later version of the plan may already cover it. QA and reviewers: check that each was settled.\n\n${carried.map((finding) => `### ${finding.id} · ${DESIGN_LENS_LABELS[finding.lens]}: ${finding.title}\n\n${finding.detail}`).join("\n\n")}` };
+            return { exitCode: 0, stdout: `${document.body.trimEnd()}\n\n---\n\n## Carried from design review (added by the factory, not the Planner)\n\nThe plan passed with these Majors open. Builder: settle each one in the code or a test, or say in your report why it doesn't apply; a later version of the plan may already cover it. QA and reviewers: check that each was settled.\n\n${carried.map((finding) => `### ${finding.id} · ${DESIGN_LENS_LABELS[finding.lens]}: ${finding.title}\n\n${finding.detail}${finding.resolution === null ? "" : `\n\nPlanner (${finding.resolution.as}, not checked by a reviewer): ${finding.resolution.note || "no note"}`}`).join("\n\n")}` };
           },
         }),
         lesson: cliCommand({

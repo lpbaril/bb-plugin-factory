@@ -6315,10 +6315,37 @@ test('in a fix check only Blockers hold the plan, and an escalated Major waits f
   assert.equal(designRoundState({ fixCheck: true, lenses: designLenses(false), findings: [major] }), 'reviewing');
 });
 
-test('only a fix check\'s unresolved Majors are carried to the Builder', () => {
-  const fixed = designFinding({ id: 'fixed', resolution: { as: 'fix', note: '', at: '' } });
-  const rounds = [{ fixCheck: false, findings: [designFinding({ id: 'early' })] }, { fixCheck: true, findings: [designFinding({ id: 'open' }), fixed, designFinding({ id: 'b', severity: 'blocker' }), designFinding({ id: 'n', severity: 'nit' })] }];
-  assert.deepEqual(carriedFindings(rounds).map(entry => entry.id), ['open']);
+test('every Major of a fix check is carried, except where the person kept the plan', () => {
+  const as = (id, resolution, choice) => designFinding({ id, resolution: { as: resolution, note: '', at: '' }, ...(choice ? { decision: { choice, by: 'person', at: '' } } : {}) });
+  const rounds = [{ fixCheck: false, findings: [designFinding({ id: 'early' })] }, { fixCheck: true, findings: [designFinding({ id: 'open', decision: null }), as('fixed', 'fix'), as('contested', 'contest'), as('kept', 'escalate', 'keep'), as('tofix', 'escalate', 'fix'), designFinding({ id: 'b', severity: 'blocker' }), designFinding({ id: 'n', severity: 'nit' })] }];
+  assert.deepEqual(carriedFindings(rounds).map(entry => entry.id), ['open', 'fixed', 'contested', 'tofix']);
+});
+
+test('a Major marked fixed with no new plan behind it still reaches the Builder', async t => {
+  const { harness, markReady, record, read } = await designFixture(t, { designFixChecksEnabled: true, designRounds: twoRounds() });
+  await markReady('plan_3');
+  await record('thr_d1', 'Zoom Out', finding(1, 'Major', 'No rounding rule'));
+  await record('thr_d2', 'Codebase Details', finding(1, 'Blocker', 'Missing helper'));
+  const resolve = (id, as, note) => harness.behavior.runCli(['design-resolve', 'TEST-1', '--finding', id, '--as', as, '--note', note], { threadId: 'thr_planner' });
+  await resolve('3.zoom-out.1', 'fix', 'Will round up');
+  await resolve('3.codebase-details.1', 'contest', 'The helper is in tip.py:12');
+  assert.equal((await read()).plans[0].reviewedCommentId, 'plan_3', 'the contest settles the round on this same plan');
+  assert.match((await harness.behavior.runCli(['plan', 'TEST-1'])).stdout, /3\.zoom-out\.1 · Zoom Out: No rounding rule[\s\S]*Planner \(fix, not checked by a reviewer\): Will round up$/);
+});
+
+test('in a fix check the Planner can\'t undo the person\'s answer', async t => {
+  const { harness, markReady, record, read } = await designFixture(t, { designFixChecksEnabled: true, designRounds: twoRounds() });
+  await markReady('plan_3');
+  await record('thr_d1', 'Zoom Out', finding(1, 'Major', 'No rounding rule'));
+  const resolve = as => harness.behavior.runCli(['design-resolve', 'TEST-1', '--finding', '3.zoom-out.1', '--as', as, '--note', 'Only the person knows this'], { threadId: 'thr_planner' });
+  assert.equal((await resolve('escalate')).exitCode, 0);
+  await record('thr_d2', 'Codebase Details');
+  assert.equal((await harness.behavior.runCli(['design-decide', 'TEST-1', 'fix', '--finding', '3.zoom-out.1'])).exitCode, 0);
+  assert.match((await resolve('fix')).stderr, /The person already answered 3\.zoom-out\.1: fix it, in a new READY plan/);
+  const factory = await read();
+  assert.equal(factory.designRounds.at(-1).findings[0].decision.choice, 'fix');
+  assert.equal(factory.plans[0].reviewedCommentId, null, 'the plan still waits for the fix');
+  assert.match((await markReady('plan_4', readyPlan('\nRound up.'))).stdout, /round 4 started \(a fix check/, 'and a new plan is checked for it');
 });
 
 test('round 2 is a full re-check: a Major still holds the plan', async t => {
@@ -6369,7 +6396,7 @@ test('a Blocker in a fix check still holds the plan until the Planner settles it
   assert.match((await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).stderr, /the Planner is resolving design findings/);
   const told = say('thr_planner', /found 1 Blocker finding, 1 Major that doesn't hold the plan\. /);
   assert.equal(told.length, 1);
-  assert.match(told[0], /Resolve each Blocker with[\s\S]*a Major you don't resolve goes to the Builder/);
+  assert.match(told[0], /Resolve each Blocker with[\s\S]*Majors go to the Builder with the plan/);
   assert.match((await markReady('plan_4', readyPlan('\nKeep the column.'))).stderr, /Resolve each Blocker of design review round 3 first: 3\.zoom-out\.1\./);
   await harness.behavior.runCli(['design-resolve', 'TEST-1', '--finding', '3.zoom-out.1', '--as', 'fix', '--note', 'Kept'], { threadId: 'thr_planner' });
   assert.match((await markReady('plan_5', readyPlan('\nKeep the tax column.'))).stdout, /round 4 started \(a fix check/);
