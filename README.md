@@ -202,6 +202,14 @@ Google's [Elephant & Goldfish Model](https://github.com/google/elephant-goldfish
   reviewers couldn't start, can be marked ready again as it is to start its round, unless its review is at the round
   cap; its answered questions stay answered. A round with no unsettled
   Blocker or Major ends the review, and its findings can't change after that.
+- **Fix checks** (off by default; `bb factory design-fix-checks APP on`, from outside an agent thread).
+  Fresh readers of a long plan always find something new, so from round 3 of one
+  review a re-check is a fix check. Its reviewers get their lens's findings from the last round
+  and check that each was fixed without breaking anything else. Only Blockers hold the plan,
+  and a new problem is a Blocker only if it would lose data, open a security hole or make the
+  plan impossible to build. Majors go to the Builder: `bb factory plan APP-12` prints them after
+  the plan, and each assignment points to them, for the Builder to settle and for QA and reviewers to check. A round where a lens
+  reads the plan for the first time is a normal round.
 - Only escalations reach you, through the Lead or as Keep and Fix buttons on the task
   on the Factory page. So do the plan's own questions for you: the Planner lists each
   one under "## Open questions" as `- For the person: Q1. <question> Assumed: <what the

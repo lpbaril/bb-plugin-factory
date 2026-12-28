@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
+const { default: plugin, computePreset, computeTokenProfile, designRoundLenses, currentDesignReview, asSentence, PAGE_NOTICE_TIMEOUT_MS, leadCompactionDue, leadCompactBackoffMs, LEAD_COMPACT_COOLDOWN_MS, parsePersonQuestions, personQuestionsGate, parseDesignFindings, planSensitivePaths, designRoundState, holdsPlan, carriedFindings, planCarried, designGate, trackGate, parseApproaches, exploreAssignment, readRecommendation, sectionText, supervisorAction, turnsFromEvents, creditUsage, mergeBlockers, sortChecks, latestRuns, mergeOverlapNote, migrateQaResults, qaCarryNote, leadMayMerge, rosterWarnings, computeHealth, parseDay, prsOpenedBetween, qaHold, qaNextStep, parseCoverage, changeRounds, fixLoopAdvice, holdoutGate, holdoutSummary, holdoutLine, computeHoldoutHealth, holdoutHealthLine, holdoutWriterLost, HOLDOUT_WRITER_LOST_MS, holdoutQuotes, computeRiskHealth, riskHealthLine } = await import('./server.ts');
 const { revertedPrNumbers, ciVerdict, computeOutcomeHealth, outcomeHealthLine, cleanOutcomeNote, OUTCOME_WINDOW_MS } = await import('./outcomes.ts');
 const { lastAction, describeQuietAgent } = await import('./silence.ts');
 const { isUiPath } = await import('./risk.ts');
@@ -6293,6 +6293,127 @@ test('a re-check that brings in new lenses says which read the plan for the firs
   assert.match(status, /Design review round 2 \(full, re-check\): reviewing/);
   const detail = await harness.behavior.callRpc('factory_board', { prefix: 'TEST' });
   assert.equal(detail.tasks.find(task => task.key === 'TEST-1').design.focused, true);
+});
+
+// ----- Fix checks -----
+
+const oldRound = (round, findings = [], over = {}) => ({ taskKey: 'TEST-1', round, planCommentId: `old_${round}`, depth: 'core', startedAt: '', lenses: designLenses(), findings, outcome: 'superseded', ...over });
+const twoRounds = () => [oldRound(1, [fullFinding(1, 'zoom-out', 'major')]), oldRound(2, [
+  { ...fullFinding(2, 'zoom-out', 'blocker'), title: 'Drops the tax column', detail: 'Where: step 2' },
+  { ...fullFinding(2, 'codebase-details', 'major'), title: 'Wrong helper', resolution: { as: 'contest', note: 'tip.py:12 has it', at: '' } },
+])];
+
+test('in a fix check only Blockers hold the plan, and an escalated Major waits for the person', () => {
+  const major = designFinding();
+  const blocker = designFinding({ severity: 'blocker' });
+  const escalated = designFinding({ resolution: { as: 'escalate', note: 'x', at: '' } });
+  assert.deepEqual([major, blocker, designFinding({ severity: 'nit' })].map(entry => holdsPlan({ fixCheck: false }, entry)), [true, true, false]);
+  assert.deepEqual([major, blocker, escalated].map(entry => holdsPlan({ fixCheck: true }, entry)), [false, true, true]);
+  assert.equal(designRoundState({ fixCheck: true, lenses: designLenses(), findings: [major] }), 'clean');
+  assert.equal(designRoundState({ fixCheck: true, lenses: designLenses(), findings: [major, blocker] }), 'resolving');
+  assert.equal(designRoundState({ fixCheck: true, lenses: designLenses(), findings: [escalated] }), 'escalated');
+  assert.equal(designRoundState({ fixCheck: true, lenses: designLenses(false), findings: [major] }), 'reviewing');
+});
+
+test('only a fix check\'s unresolved Majors are carried to the Builder', () => {
+  const fixed = designFinding({ id: 'fixed', resolution: { as: 'fix', note: '', at: '' } });
+  const rounds = [{ fixCheck: false, findings: [designFinding({ id: 'early' })] }, { fixCheck: true, findings: [designFinding({ id: 'open' }), fixed, designFinding({ id: 'b', severity: 'blocker' }), designFinding({ id: 'n', severity: 'nit' })] }];
+  assert.deepEqual(carriedFindings(rounds).map(entry => entry.id), ['open']);
+});
+
+test('round 2 is a full re-check: a Major still holds the plan', async t => {
+  const { markReady, record, spawns, read } = await designFixture(t, { designRounds: twoRounds().slice(0, 1) });
+  assert.match((await markReady('plan_2')).stdout, /Design review round 2 started \(a re-check\)/);
+  assert.doesNotMatch(spawns[0].prompt, /This is a fix check/);
+  await record('thr_d1', 'Zoom Out', finding(1, 'Major', 'Another gap'));
+  assert.equal((await read()).plans[0].reviewedCommentId, null);
+});
+
+test('round 3 checks the last fixes, and passes with its Majors carried to the Builder', async t => {
+  const { harness, markReady, record, spawns, read, posted, say } = await designFixture(t, { designFixChecksEnabled: true, designRounds: twoRounds() });
+  assert.match((await markReady('plan_3')).stdout, /Design review round 3 started \(a fix check: only Blockers hold the plan\)/);
+  assert.ok(posted.some(body => /^\*\*Design review, round 3\*\* of plan comment `plan_3`: a fix check, where only Blockers hold the plan: re-checking Zoom Out, Codebase Details, which found a Blocker or Major in round 2\./.test(body)), posted.join('\n'));
+  assert.match(spawns[0].prompt, /## This is a fix check[\s\S]*\*\*2\.zoom-out\.1\*\* \(Blocker\): Drops the tax column\n  Where: step 2/);
+  assert.doesNotMatch(spawns[0].prompt, /Wrong helper/, 'each lens gets only its own findings');
+  assert.match(spawns[1].prompt, /Wrong helper[\s\S]*Not fixed, because: tip\.py:12 has it/);
+  await record('thr_d1', 'Zoom Out', finding(1, 'Major', 'No rounding rule'));
+  assert.equal((await read()).plans[0].reviewedCommentId, null, 'the other lens is still reading');
+  assert.doesNotMatch((await harness.behavior.runCli(['plan', 'TEST-1'])).stdout, /Carried from design review/);
+  await record('thr_d2', 'Codebase Details');
+  const factory = await read();
+  assert.equal(factory.designRounds.at(-1).fixCheck, true);
+  assert.equal(factory.designRounds.at(-1).outcome, 'clean');
+  assert.equal(factory.plans[0].reviewedCommentId, 'plan_3');
+  assert.ok(posted.some(body => /^\*\*Design review passed\*\* in round 3: no Blockers\. 1 Major goes to the Builder with the plan: 3\.zoom-out\.1 \(No rounding rule\)\./.test(body)), posted.join('\n'));
+  assert.equal(say('thr_planner', /found \d+ Blocker/).length, 0, 'nothing for the Planner to do');
+  const printed = (await harness.behavior.runCli(['plan', 'TEST-1'])).stdout;
+  assert.match(printed, /^Factory plan: READY[\s\S]*## Carried from design review[\s\S]*### 3\.zoom-out\.1 · Zoom Out: No rounding rule[\s\S]*Suggested fix: do this\.$/);
+  assert.equal((await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).exitCode, 0);
+  assert.match(spawns.at(-1).prompt, /passed design review with 1 Major open, which the plan comment doesn't show\. Run bb factory plan TEST-1/);
+});
+
+test('carried Majors belong to the plan the review ended on, not a newer one', () => {
+  const plan = { commentId: 'plan_3', reviewedCommentId: 'plan_3', carried: ['x'] };
+  assert.deepEqual(planCarried(plan), ['x']);
+  assert.deepEqual(planCarried({ ...plan, commentId: 'plan_4' }), []);
+  assert.deepEqual(planCarried({ commentId: null, reviewedCommentId: null, carried: ['x'] }), []);
+  assert.deepEqual(planCarried(undefined), []);
+});
+
+test('a Blocker in a fix check still holds the plan until the Planner settles it', async t => {
+  const { harness, markReady, record, read, say, spawns } = await designFixture(t, { designFixChecksEnabled: true, designRounds: twoRounds() });
+  await markReady('plan_3');
+  await record('thr_d1', 'Zoom Out', finding(1, 'Blocker', 'Tax column still dropped'));
+  await record('thr_d2', 'Codebase Details', finding(1, 'Major', 'Vague step'));
+  assert.equal((await read()).plans[0].reviewedCommentId, null);
+  assert.match((await harness.behavior.runCli(['assign', 'TEST-1', '--role', 'build'])).stderr, /the Planner is resolving design findings/);
+  const told = say('thr_planner', /found 1 Blocker finding, 1 Major that doesn't hold the plan\. /);
+  assert.equal(told.length, 1);
+  assert.match(told[0], /Resolve each Blocker with[\s\S]*a Major you don't resolve goes to the Builder/);
+  assert.match((await markReady('plan_4', readyPlan('\nKeep the column.'))).stderr, /Resolve each Blocker of design review round 3 first: 3\.zoom-out\.1\./);
+  await harness.behavior.runCli(['design-resolve', 'TEST-1', '--finding', '3.zoom-out.1', '--as', 'fix', '--note', 'Kept'], { threadId: 'thr_planner' });
+  assert.match((await markReady('plan_5', readyPlan('\nKeep the tax column.'))).stdout, /round 4 started \(a fix check/);
+  assert.equal(spawns.length, 3, 'only the lens with a Blocker checks again');
+  await record('thr_d3', 'Zoom Out');
+  assert.deepEqual((await read()).plans[0].carried.map(entry => entry.id), ['3.codebase-details.1'], 'a Major from an earlier fix check is still carried');
+});
+
+test('a lens reading the plan for the first time makes the round a full one', async t => {
+  const { markReady, spawns, read } = await designFixture(t, { designFixChecksEnabled: true, designRounds: twoRounds() });
+  await markReady('plan_3', readyPlan('\nTouches `src/auth/login.ts`.'));
+  assert.equal((await read()).designRounds.at(-1).fixCheck, false);
+  assert.ok(spawns.every(spawn => !/This is a fix check/.test(spawn.prompt)));
+});
+
+test('a plan the person accepts keeps the Majors its fix checks carried', async t => {
+  const { harness, markReady, read, posted } = await designFixture(t, { designFixChecksEnabled: true, designRounds: [...twoRounds(), oldRound(3, [{ ...fullFinding(3, 'zoom-out', 'major'), resolution: null }], { fixCheck: true }), oldRound(4), oldRound(5)] });
+  assert.match((await markReady('plan_6')).stdout, /No design review round started/);
+  assert.equal((await harness.behavior.runCli(['design-accept', 'TEST-1', '--reason', 'The person accepts it'], { threadId: 'thr_lead' })).exitCode, 0);
+  assert.deepEqual((await read()).plans[0].carried.map(entry => entry.id), ['3.zoom-out.1']);
+  assert.ok(posted.some(body => /The person accepts it 1 Major goes to the Builder/.test(body)), posted.join('\n'));
+});
+
+test('fix checks are off unless the person turns them on, from outside an agent thread', async t => {
+  const { harness, markReady, spawns, read } = await designFixture(t, { designRounds: twoRounds() });
+  assert.equal((await harness.behavior.runCli(['design-fix-checks', 'TEST'])).stdout, 'TEST: design fix checks off.');
+  assert.match((await harness.behavior.runCli(['design-fix-checks', 'TEST', 'on'], { threadId: 'thr_lead' })).stderr, /Only the person can change this/);
+  assert.match((await harness.behavior.runCli(['design-fix-checks', 'TEST', 'maybe'])).stderr, /on or off/);
+  assert.match((await markReady('plan_3')).stdout, /round 3 started \(a re-check\)/);
+  assert.equal((await read()).designRounds.at(-1).fixCheck, false);
+  assert.ok(spawns.every(spawn => !/This is a fix check/.test(spawn.prompt)));
+  assert.equal((await harness.behavior.runCli(['design-fix-checks', 'TEST', 'on'])).exitCode, 0);
+  const factory = await read();
+  assert.equal(factory.designFixChecksEnabled, true);
+  assert.equal(factory.designRounds.at(-1).fixCheck, false, 'a running round keeps its rules');
+});
+
+test('only a factory with fix checks on tells its Lead and Planner about them', () => {
+  const lead = fixChecks => leadPrompt({ factoryName: 'F', prefix: 'F', goal: null, designReview: true, fixChecks });
+  const planner = fixChecks => workerPrompt({ role: 'plan', factoryName: 'F', prefix: 'F', task: { key: 'T-1', title: 't', description: '' }, instructions: null, builderThreadId: null, designReview: true, fixChecks });
+  for (const prompt of [lead, planner]) {
+    assert.match(prompt(true), /From round 3 of one review/);
+    assert.doesNotMatch(prompt(undefined), /fix check/);
+  }
 });
 
 test('the current review is the rounds since the last one that ended', () => {

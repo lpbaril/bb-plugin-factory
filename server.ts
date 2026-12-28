@@ -55,6 +55,7 @@ import {
   DESIGN_LENS_LABELS,
   DESIGN_RESOLUTIONS,
   DESIGN_SEVERITIES,
+  FULL_DESIGN_ROUNDS,
   MAX_DESIGN_ROUNDS,
   designReviewPrompt,
   type DesignLens,
@@ -595,13 +596,31 @@ export function parseDesignFindings(body: string, lens: DesignLens): { findings:
 }
 
 /**
- * Where a round stands. Only Blockers and Majors hold the plan: reviewing until every lens has
+ * Whether a finding holds the plan. Blockers do, and Majors too until the review's fix checks, where a
+ * Major goes to the Builder instead, unless the Planner escalated it: then the person's answer is owed.
+ */
+export function holdsPlan(round: Partial<Pick<DesignRound, "fixCheck">>, finding: Pick<DesignFinding, "severity"> & Partial<Pick<DesignFinding, "resolution">>): boolean {
+  return finding.severity === "blocker" || (finding.severity === "major" && (round.fixCheck !== true || finding.resolution?.as === "escalate"));
+}
+
+/** The Majors a review's fix checks left for the Builder: those the Planner neither fixed, contested nor escalated. */
+export function carriedFindings(review: readonly Pick<DesignRound, "fixCheck" | "findings">[]): DesignFinding[] {
+  return review.flatMap((round) => (round.fixCheck ? round.findings.filter((finding) => finding.severity === "major" && finding.resolution === null) : []));
+}
+
+/** The carried Majors that go with a task's current plan. A newer READY plan gets its own review, so it has none yet. */
+export function planCarried<T>(plan: { commentId: string | null; reviewedCommentId: string | null; carried: readonly T[] } | undefined): readonly T[] {
+  return plan !== undefined && plan.commentId !== null && plan.reviewedCommentId === plan.commentId ? plan.carried : [];
+}
+
+/**
+ * Where a round stands. Only findings that hold the plan count (see holdsPlan): reviewing until every lens has
  * reported; then clean, or resolving until the Planner has resolved each, escalated while the person
  * hasn't answered one, needs-new-plan when any is to be fixed, and settled otherwise.
  */
-export function designRoundState(round: Pick<DesignRound, "lenses" | "findings">): "reviewing" | "clean" | "resolving" | "escalated" | "needs-new-plan" | "settled" {
+export function designRoundState(round: Pick<DesignRound, "lenses" | "findings"> & Partial<Pick<DesignRound, "fixCheck">>): "reviewing" | "clean" | "resolving" | "escalated" | "needs-new-plan" | "settled" {
   if (round.lenses.some((entry) => entry.findingsCommentId === null)) return "reviewing";
-  const blocking = round.findings.filter((finding) => finding.severity !== "nit");
+  const blocking = round.findings.filter((finding) => holdsPlan(round, finding));
   if (blocking.length === 0) return "clean";
   if (blocking.some((finding) => finding.resolution === null)) return "resolving";
   if (blocking.some((finding) => finding.resolution!.as === "escalate" && finding.decision === null)) return "escalated";
@@ -1092,7 +1111,7 @@ export function currentDesignReview<T extends Pick<DesignRound, "outcome"> & { r
  */
 export function designRoundLenses(
   depthLenses: readonly DesignLens[],
-  rounds: readonly (Pick<DesignRound, "lenses" | "findings" | "outcome"> & { round?: number })[],
+  rounds: readonly (Pick<DesignRound, "lenses" | "findings" | "outcome"> & Partial<Pick<DesignRound, "fixCheck">> & { round?: number })[],
   startRound = 1,
 ): { lenses: DesignLens[]; focused: boolean; rechecking: DesignLens[]; firstRead: DesignLens[] } {
   const all = { lenses: [...depthLenses], focused: false, rechecking: [], firstRead: [] };
@@ -1101,7 +1120,7 @@ export function designRoundLenses(
   const last = review.at(-1);
   if (last === undefined) return all;
   if (last.lenses.length === 0 || last.lenses.some((entry) => entry.findingsCommentId === null)) return all;
-  const found = new Set(last.findings.filter((finding) => finding.severity !== "nit").map((finding) => finding.lens));
+  const found = new Set(last.findings.filter((finding) => holdsPlan(last, finding)).map((finding) => finding.lens));
   if (found.size === 0) return all;
   const read = new Set(review.flatMap((round) => round.lenses.map((entry) => entry.lens)));
   const rechecking = DESIGN_LENSES.filter((lens) => found.has(lens));
@@ -1306,6 +1325,8 @@ const designRoundSchema = z.object({
   depth: z.enum(["core", "full"]),
   /** A re-check: only the lenses that found a Blocker or Major last round, plus any reading the plan for the first time. */
   focused: z.boolean().default(false),
+  /** A re-check past the review's full rounds: it checks the last fixes, and only Blockers hold the plan. */
+  fixCheck: z.boolean().default(false),
   startedAt: z.string(),
   lenses: z.array(z.object({
     lens: z.enum(DESIGN_LENSES),
@@ -1416,6 +1437,8 @@ const factorySchema = z.object({
     designRequired: z.boolean().default(false),
     /** The READY comment that passed design review, or that the person accepted. */
     reviewedCommentId: z.string().nullable().default(null),
+    /** Majors that review left for the Builder when it ended. They belong to reviewedCommentId. */
+    carried: z.array(designFindingSchema).default([]),
     /** Questions the plan says only the person can answer, from its READY comment. */
     personQuestions: z.array(personQuestionSchema).default([]),
     /**
@@ -1444,6 +1467,8 @@ const factorySchema = z.object({
   explorations: z.array(explorationSchema).default([]),
   /** Fresh design review of READY plans: on for new factories, and a person's choice for existing ones. */
   designReviewEnabled: z.boolean().default(false),
+  /** Design review's later rounds are fix checks (see FULL_DESIGN_ROUNDS). Off unless the person turns it on: its effect is still being measured. */
+  designFixChecksEnabled: z.boolean().default(false),
   designRounds: z.array(designRoundSchema).default([]),
   /**
    * Where each task's current design review starts, when a review ended without a round to mark (the
@@ -1524,6 +1549,7 @@ const boardTaskSchema = z.object({
     round: z.number(),
     depth: z.enum(["core", "full"]),
     focused: z.boolean(),
+    fixCheck: z.boolean(),
     state: z.enum(["reviewing", "clean", "resolving", "escalated", "needs-new-plan", "settled", "accepted", "superseded"]),
     passed: z.boolean(),
     lenses: z.array(z.object({ lens: z.enum(DESIGN_LENSES), threadId: z.string(), recorded: z.boolean() })),
@@ -2660,6 +2686,7 @@ export default async function plugin(bb: BbPluginApi) {
       round: round.round,
       depth: round.depth,
       focused: round.focused,
+      fixCheck: round.fixCheck,
       state,
       passed: plan !== undefined && plan.commentId !== null && plan.reviewedCommentId === plan.commentId,
       lenses: round.lenses.map((entry) => ({ lens: entry.lens, threadId: entry.threadId, recorded: entry.findingsCommentId !== null })),
@@ -2845,6 +2872,7 @@ export default async function plugin(bb: BbPluginApi) {
       closeAdvice: {},
       stopReports: [],
       designReviewEnabled: true,
+      designFixChecksEnabled: false,
       designRounds: [],
       designReviews: {},
       designDepth: {},
@@ -3384,7 +3412,7 @@ export default async function plugin(bb: BbPluginApi) {
       permissionMode: await permissionModeFor(providerId),
       title: `${currentFactory.name} · Lead`,
       pinned: true,
-      prompt: leadPrompt({ holdouts: currentFactory.holdoutsEnabled, designReview: currentFactory.designReviewEnabled, tracks: currentFactory.tracksEnabled, evidenceContract: currentFactory.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergePolicy: currentFactory.mergePolicy }),
+      prompt: leadPrompt({ holdouts: currentFactory.holdoutsEnabled, designReview: currentFactory.designReviewEnabled, fixChecks: currentFactory.designFixChecksEnabled, tracks: currentFactory.tracksEnabled, evidenceContract: currentFactory.evidenceContract, factoryName: currentFactory.name, prefix: currentFactory.prefix, goal, alignment, mergePolicy: currentFactory.mergePolicy }),
       pluginMetadata: { factory: currentFactory.prefix, role: "lead" },
     });
     await mutateFactory(currentFactory.prefix, (current) => {
@@ -3550,13 +3578,13 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const open = latestDesignRound(factory, task.key);
         if (open !== null && open.outcome === null) {
-          const unresolved = open.findings.filter((finding) => finding.severity !== "nit" && finding.resolution === null);
+          const unresolved = open.findings.filter((finding) => holdsPlan(open, finding) && finding.resolution === null);
           if (unresolved.length > 0) {
-            throw new PluginCliError(`Resolve each Blocker and Major of design review round ${open.round} first: ${unresolved.map((finding) => finding.id).join(", ")}.`, { code: "design_findings_unresolved", hint: `Use \`bb factory design-resolve ${task.key} --finding <id> --as fix|contest|escalate|decline --note "<why>"\`.` });
+            throw new PluginCliError(`Resolve each ${open.fixCheck ? "Blocker" : "Blocker and Major"} of design review round ${open.round} first: ${unresolved.map((finding) => finding.id).join(", ")}.`, { code: "design_findings_unresolved", hint: `Use \`bb factory design-resolve ${task.key} --finding <id> --as fix|contest|escalate|decline --note "<why>"\`.` });
           }
         }
         const previous = factory.designRounds.filter((round) => round.taskKey === task.key).at(-1);
-        if (previous !== undefined && previous.planDigest === planDigest(document.body) && previous.findings.some((finding) => finding.severity !== "nit")) {
+        if (previous !== undefined && previous.planDigest === planDigest(document.body) && previous.findings.some((finding) => holdsPlan(previous, finding))) {
           throw new PluginCliError(`This plan's text is the same as the one design review round ${previous.round} found problems in. Change it to address the findings first.`, { code: "plan_unchanged" });
         }
       }
@@ -3593,6 +3621,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (target !== undefined) change(target, current);
     });
   }
+  const carriedText = (carried: readonly DesignFinding[]) => (carried.length === 0 ? "" : ` ${carried.length} Major${carried.length === 1 ? " goes" : "s go"} to the Builder with the plan: ${carried.map((finding) => `${finding.id} (${finding.title})`).join("; ")}.`);
   const findingLine = (finding: DesignFinding) => `${finding.id} · ${finding.severity === "nit" ? "Nit" : finding.severity === "major" ? "Major" : "Blocker"} (${DESIGN_LENS_LABELS[finding.lens]}): ${finding.title}`;
 
   /**
@@ -3630,6 +3659,14 @@ export default async function plugin(bb: BbPluginApi) {
     const sensitive = planSensitivePaths(body);
     const depth = factory.designDepth[taskKey] === "full" || sensitive.length > 0 ? "full" : "core";
     const { lenses, focused, rechecking, firstRead } = designRoundLenses(depth === "full" ? DESIGN_LENSES : CORE_DESIGN_LENSES, previous, mark?.startRound);
+    // A lens reading the plan for the first time reads all of it, so its round isn't a fix check.
+    const fixCheck = factory.designFixChecksEnabled && focused && firstRead.length === 0 && inReview > FULL_DESIGN_ROUNDS;
+    const lastRound = review.at(-1);
+    const toCheck = (lens: DesignLens) => (lastRound?.findings ?? []).filter((finding) => finding.lens === lens && holdsPlan(lastRound!, finding)).map((finding) => ({
+      id: finding.id, severity: finding.severity, title: finding.title, detail: finding.detail,
+      contested: finding.decision?.choice === "keep" ? "The person decided to keep the plan as it is here. Don't raise this again."
+        : finding.resolution?.as === "contest" ? finding.resolution.note : null,
+    }));
     // A seat on a provider this machine doesn't have would leave every plan waiting. Fall back to the
     // Planner's, and say so: it loses the second provider, not the review.
     let execution = await executionFor("designreview");
@@ -3649,7 +3686,7 @@ export default async function plugin(bb: BbPluginApi) {
           parentThreadId: factory.leadThreadId ?? undefined,
           parentNotifications: "stuck",
           title: `${taskKey} · Design review: ${DESIGN_LENS_LABELS[lens]} · round ${number}: ${task.title}`.slice(0, 200),
-          prompt: designReviewPrompt({ factoryName: factory.name, prefix, task, lens, round: number, planCommentId }),
+          prompt: designReviewPrompt({ factoryName: factory.name, prefix, task, lens, round: number, planCommentId, fixCheck: fixCheck ? toCheck(lens) : null }),
           pluginMetadata: { factory: prefix, role: "designreview", taskKey },
           environment: { type: "project-default" },
         });
@@ -3672,7 +3709,7 @@ export default async function plugin(bb: BbPluginApi) {
       const plan = current.plans.find((entry) => entry.taskKey === taskKey);
       if (plan !== undefined) plan.roundNotStarted = null;
       current.designRounds.push({
-        taskKey, round: number, planCommentId, planDigest: planDigest(body), depth, focused, startedAt: now,
+        taskKey, round: number, planCommentId, planDigest: planDigest(body), depth, focused, fixCheck, startedAt: now,
         lenses: started.map((entry) => ({ lens: entry.lens, threadId: entry.threadId, findingsCommentId: null, recordedAt: null, quietNotifiedAt: null, worktreeDeletedAt: null, cleanedAt: null })),
         findings: [], outcome: null, sentToPlannerAt: null, escalationsNotifiedAt: null, outcomeNotifiedAt: null,
       });
@@ -3680,13 +3717,13 @@ export default async function plugin(bb: BbPluginApi) {
     const names = (list: readonly DesignLens[]) => list.map((lens) => DESIGN_LENS_LABELS[lens]).join(", ");
     const depthReason = sensitive.length > 0 ? ` (it names ${sensitive.slice(0, 3).map((path) => `\`${path}\``).join(", ")})` : "";
     const scope = focused
-      ? `re-checking ${names(rechecking)}, which found a Blocker or Major in round ${number - 1}${firstRead.length === 0 ? "" : `, with ${names(firstRead)} reading the plan for the first time at ${depth} depth${depthReason}`}`
+      ? `${fixCheck ? "a fix check, where only Blockers hold the plan: " : ""}re-checking ${names(rechecking)}, which found ${lastRound?.fixCheck ? "a Blocker" : "a Blocker or Major"} in round ${number - 1}${firstRead.length === 0 ? "" : `, with ${names(firstRead)} reading the plan for the first time at ${depth} depth${depthReason}`}`
       : depth === "full" ? `full depth${depthReason}` : "core lenses";
     // A plan changed after its review ended gets a new review, with its own rounds.
     const fresh = endedBefore === undefined ? "" : ` A new review: the last one ended after round ${endedBefore.round}, on an earlier plan.`;
     await comment(task.id, `**Design review, round ${number}** of plan comment \`${planCommentId}\`: ${scope}. ${started.map((entry) => `${DESIGN_LENS_LABELS[entry.lens]} \`${entry.threadId}\``).join(", ")}.${fresh}${fellBack ? ` The design reviewer seat's provider isn't available here, so they run on the Planner's (${execution.providerId}).` : ""}`);
     bb.realtime.publish(BOARD_CHANGED, { prefix });
-    return `Design review round ${number} started (${focused ? "a re-check" : depth === "full" ? "full depth" : "core lenses"}). A Builder waits until the plan passes.`;
+    return `Design review round ${number} started (${fixCheck ? "a fix check: only Blockers hold the plan" : focused ? "a re-check" : depth === "full" ? "full depth" : "core lenses"}). A Builder waits until the plan passes.`;
   }
 
   /** Records that a READY comment's round didn't start, keeping when the Lead was told unless `notifiedAt` says it was just now. */
@@ -3877,8 +3914,10 @@ export default async function plugin(bb: BbPluginApi) {
     const plan = factory.plans.find((entry) => entry.taskKey === taskKey);
     const state = designRoundState(round);
     const nits = round.findings.filter((finding) => finding.severity === "nit");
+    const mustResolve = round.fixCheck ? "Blocker" : "Blocker or Major";
     if (state === "clean" || state === "settled") {
       let claimed = false;
+      const carried = carriedFindings(currentDesignReview(factory.designRounds.filter((entry) => entry.taskKey === taskKey && entry.round <= number), factory.designReviews[taskKey]?.startRound));
       if (round.outcome === null) {
         // Set once: only the call that set it posts the comment.
         await updateDesignRound(prefix, taskKey, number, (target, current) => {
@@ -3886,17 +3925,20 @@ export default async function plugin(bb: BbPluginApi) {
           claimed = true;
           target.outcome = state === "clean" ? "clean" : "resolved";
           const entry = current.plans.find((candidate) => candidate.taskKey === taskKey);
-          if (entry !== undefined && entry.commentId === round.planCommentId) entry.reviewedCommentId = round.planCommentId;
+          if (entry !== undefined && entry.commentId === round.planCommentId) {
+            entry.reviewedCommentId = round.planCommentId;
+            entry.carried = carried;
+          }
         });
       }
       if (claimed) {
         const task = await getTaskByKey(taskKey);
-        await comment(task.id, `**Design review passed** in round ${number}${state === "clean" ? ": no Blockers or Majors" : ": every Blocker and Major is settled"}.${nits.length > 0 ? ` ${nits.length} Nit${nits.length === 1 ? "" : "s"} for the Planner to consider.` : ""}`);
+        await comment(task.id, `**Design review passed** in round ${number}${state === "clean" ? `: no ${round.fixCheck ? "Blockers" : "Blockers or Majors"}` : `: every ${round.fixCheck ? "Blocker" : "Blocker and Major"} is settled`}.${carriedText(carried)}${nits.length > 0 ? ` ${nits.length} Nit${nits.length === 1 ? "" : "s"} for the Planner to consider.` : ""}`);
         bb.realtime.publish(BOARD_CHANGED, { prefix });
       }
       if (round.outcomeNotifiedAt === null) {
         if (state === "clean" && nits.length > 0 && plan !== undefined) {
-          await tellThread(plan.threadId, `[factory] Design review of ${taskKey} found no Blockers or Majors. These Nits are optional; take any into a new READY plan only if they're worth another round:\n${nits.map(findingLine).join("\n")}`);
+          await tellThread(plan.threadId, `[factory] Design review of ${taskKey} found no ${round.fixCheck ? "Blockers" : "Blockers or Majors"}. These Nits are optional; take any into a new READY plan only if they're worth another round:\n${nits.map(findingLine).join("\n")}`);
         }
         if (await tellLead(factory, `[factory] ${taskKey}'s plan passed design review in round ${number}. A Builder can start.`)) {
           await updateDesignRound(prefix, taskKey, number, (target) => { target.outcomeNotifiedAt = new Date().toISOString(); });
@@ -3906,8 +3948,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (state === "reviewing") return;
     if (round.sentToPlannerAt === null && plan !== undefined) {
-      const blocking = round.findings.filter((finding) => finding.severity !== "nit");
-      const sent = await tellThread(plan.threadId, `[factory] Design review round ${number} of ${taskKey} found ${blocking.length} Blocker or Major finding${blocking.length === 1 ? "" : "s"}${nits.length > 0 ? ` and ${nits.length} Nit${nits.length === 1 ? "" : "s"}` : ""}. The reviewers' comments have the details. Resolve each Blocker and Major with \`bb factory design-resolve ${taskKey} --finding <id> --as fix|contest|escalate|decline --note "<why>"\`; Nits are optional.\n\n${round.findings.map(findingLine).join("\n")}\n\nAfter any fix, post a new complete READY plan and run \`bb factory plan-ready ${taskKey} --comment <id>\` again.`);
+      const blocking = round.findings.filter((finding) => holdsPlan(round, finding));
+      const majors = round.fixCheck ? round.findings.filter((finding) => finding.severity === "major" && !holdsPlan(round, finding)) : [];
+      const sent = await tellThread(plan.threadId, `[factory] Design review round ${number} of ${taskKey} found ${blocking.length} ${mustResolve} finding${blocking.length === 1 ? "" : "s"}${majors.length > 0 ? `, ${majors.length} Major${majors.length === 1 ? "" : "s"} that ${majors.length === 1 ? "doesn't" : "don't"} hold the plan` : ""}${nits.length > 0 ? ` and ${nits.length} Nit${nits.length === 1 ? "" : "s"}` : ""}. The reviewers' comments have the details. Resolve each ${round.fixCheck ? "Blocker" : "Blocker and Major"} with \`bb factory design-resolve ${taskKey} --finding <id> --as fix|contest|escalate|decline --note "<why>"\`; ${round.fixCheck ? "a Major you don't resolve goes to the Builder with the plan, and " : ""}Nits are optional.\n\n${round.findings.map(findingLine).join("\n")}\n\nAfter any fix, post a new complete READY plan and run \`bb factory plan-ready ${taskKey} --comment <id>\` again.`);
       if (sent) await updateDesignRound(prefix, taskKey, number, (target) => { target.sentToPlannerAt = new Date().toISOString(); });
       else await tellLead(factory, `[factory] Design review round ${number} of ${taskKey} has findings for the Planner, but its thread ${plan.threadId} can't be reached. Assign the Planner again: the new one reads the findings from the task and resolves them.`);
     }
@@ -3987,16 +4030,18 @@ export default async function plugin(bb: BbPluginApi) {
       const plan = factory.plans.find((entry) => entry.taskKey === task.key);
       if (plan === undefined || plan.commentId === null) throw new PluginCliError(`${task.key} has no READY plan to accept.`, { code: "design_accept_no_plan" });
       if (reason.trim().length < 5) throw new PluginCliError("Give the person's reason with --reason.", { code: "design_accept_reason" });
+      const carried = carriedFindings(currentDesignReview(factory.designRounds.filter((round) => round.taskKey === task.key), factory.designReviews[task.key]?.startRound));
       await mutateFactory(factory.prefix, (current) => {
         const entry = current.plans.find((candidate) => candidate.taskKey === task.key)!;
         entry.reviewedCommentId = entry.commentId;
+        entry.carried = carried;
         for (const round of current.designRounds) if (round.taskKey === task.key && round.outcome === null) round.outcome = "accepted";
         // This ends the review even when no round is open to mark, as after the round cap: the next plan starts a new one.
         const rounds = current.designRounds.filter((round) => round.taskKey === task.key);
         current.designReviews[task.key] = { startRound: (rounds.at(-1)?.round ?? 0) + 1, capNotifiedAt: null };
       });
       await stopUnfinishedReviewers(factory.designRounds.filter((round) => round.taskKey === task.key && round.outcome === null));
-      await comment(task.id, `**Plan accepted without further design review** (comment \`${plan.commentId}\`), by ${threadId === null ? "the person" : "the Lead, for the person"}: ${reason.trim()}`);
+      await comment(task.id, `**Plan accepted without further design review** (comment \`${plan.commentId}\`), by ${threadId === null ? "the person" : "the Lead, for the person"}: ${reason.trim()}${carriedText(carried)}`);
       bb.realtime.publish(BOARD_CHANGED, { prefix: factory.prefix });
     });
   }
@@ -4448,6 +4493,7 @@ export default async function plugin(bb: BbPluginApi) {
         task,
         tracks: factory.tracksEnabled,
         designReview: factory.designReviewEnabled,
+        fixChecks: factory.designFixChecksEnabled,
         holdouts: factory.holdoutsEnabled,
         visualProof: factory.visualProofEnabled,
         instructions: [
@@ -4455,6 +4501,7 @@ export default async function plugin(bb: BbPluginApi) {
           args.candidate === undefined ? null : exploreAssignment(args.candidate, EXPLORE_TIMEBOX_MINUTES),
           openPr === undefined || continuing === null ? null : `PR #${openPr.number} is already open for ${task.key}, on this worktree's branch (\`${openPr.branch}\`). You're continuing it: stay on this branch, commit and push to it, and don't open another PR.`,
           plan?.commentId == null ? null : `Canonical plan for ${task.key}: task comment ${plan.commentId}. ${(PR_REVIEW_ROLES as readonly string[]).includes(args.role) || args.role === "risk" ? `Read it with bb factory plan ${task.key}, which leaves out other reviewers' verdicts` : `Read it directly with bb tasks show ${task.key} (including comments)`}; preserve its acceptance criteria.`,
+          args.role === "plan" || planCarried(plan).length === 0 ? null : `The plan passed design review with ${planCarried(plan).length} Major${planCarried(plan).length === 1 ? "" : "s"} open, which the plan comment doesn't show. Run bb factory plan ${task.key}: it prints them after the plan, with what your role does about them.`,
         ].filter((part) => part != null).join("\n\n") || null,
         builderThreadId: builder?.threadId ?? null,
         pr,
@@ -4503,7 +4550,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (args.role === "plan") {
         current.plans = current.plans.filter((entry) => entry.taskKey !== task.key);
-        current.plans.push({ taskKey: task.key, threadId: thread.id, commentId: null, designRequired: false, reviewedCommentId: null, personQuestions: [], roundNotStarted: null });
+        current.plans.push({ taskKey: task.key, threadId: thread.id, commentId: null, designRequired: false, reviewedCommentId: null, carried: [], personQuestions: [], roundNotStarted: null });
       }
       // A new QA run replaces the old results, on every open PR of the task: the gate shouldn't stay open
       // on a pass someone is re-checking. A closed PR's result stays as the record of what happened to it.
@@ -8848,6 +8895,23 @@ ${findings}`;
             return { exitCode: 0, stdout: `${factory.prefix}: design review ${requested}. It applies to plans marked ready from now on; agents already running keep their first brief, and their standing rules change on their next turn.` };
           },
         }),
+        "design-fix-checks": cliCommand({
+          summary: "Show or set whether design review's rounds from round 3 only check the last fixes, with only Blockers holding the plan: on or off (setting it is for the person only)",
+          positionals: [
+            { name: "factory", description: "Factory prefix", required: true },
+            { name: "state", description: "on or off; omit to show it" },
+          ],
+          async run(input, ctx) {
+            const factory = await findFactory(input.positionals.factory);
+            const requested = input.positionals.state;
+            const inert = factory.designReviewEnabled ? "" : " Design review is off, so this has no effect yet.";
+            if (requested === undefined) return { exitCode: 0, stdout: `${factory.prefix}: design fix checks ${factory.designFixChecksEnabled ? "on" : "off"}.${inert}` };
+            if (requested !== "on" && requested !== "off") throw new PluginCliError("The state is on or off.", { code: "design_fix_checks_input" });
+            if (ctx.threadId != null) throw new PluginCliError("Only the person can change this, from outside an agent thread.", { code: "design_fix_checks_person_only" });
+            await mutateFactory(factory.prefix, (current) => { current.designFixChecksEnabled = requested === "on"; });
+            return { exitCode: 0, stdout: `${factory.prefix}: design fix checks ${requested}. It applies to rounds started from now on; a round already running keeps its rules.${inert}` };
+          },
+        }),
         holdouts: cliCommand({
           summary: "Show or set whether a Scenario writer drafts holdout scenarios for QA alone: on or off (setting it is for the person only)",
           positionals: [
@@ -9141,7 +9205,9 @@ ${findings}`;
             const { comments } = await tasksRpc("listComments", { taskId: task.id }, z.object({ comments: z.array(commentSchema) }));
             const document = comments.find((entry) => entry.id === plan.commentId);
             if (document === undefined) throw new PluginCliError(`${task.key}'s plan comment ${plan.commentId} is gone.`, { code: "plan_missing" });
-            return { exitCode: 0, stdout: document.body };
+            const carried = planCarried(plan);
+            if (carried.length === 0) return { exitCode: 0, stdout: document.body };
+            return { exitCode: 0, stdout: `${document.body.trimEnd()}\n\n---\n\n## Carried from design review (added by the factory, not the Planner)\n\nThe plan passed with these Majors open. Builder: settle each one in the code or a test, or say in your report why it doesn't apply; a later version of the plan may already cover it. QA and reviewers: check that each was settled.\n\n${carried.map((finding) => `### ${finding.id} · ${DESIGN_LENS_LABELS[finding.lens]}: ${finding.title}\n\n${finding.detail}`).join("\n\n")}` };
           },
         }),
         lesson: cliCommand({
@@ -9456,9 +9522,10 @@ ${findings}`;
                 }
                 if (task.design !== null) {
                   const blocking = task.design.findings.filter((finding) => finding.severity !== "nit");
-                  lines.push(`      Design review round ${task.design.round} (${task.design.depth}${task.design.focused ? ", re-check" : ""}): ${task.design.passed ? "passed" : task.design.state}${blocking.length > 0 ? ` · ${blocking.length} Blocker or Major` : ""}`);
+                  const design = task.design;
+                  lines.push(`      Design review round ${task.design.round} (${task.design.depth}${task.design.fixCheck ? ", fix check" : task.design.focused ? ", re-check" : ""}): ${task.design.passed ? "passed" : task.design.state}${blocking.length > 0 ? ` · ${blocking.length} Blocker or Major` : ""}`);
                   for (const finding of task.design.findings.filter((entry) => entry.severity !== "nit")) {
-                    lines.push(`        ${finding.id} ${finding.severity}: ${finding.title}${finding.resolution === null ? " (unresolved)" : ` → ${finding.resolution.as}${finding.decision === null ? "" : `, ${finding.decision.by === "page" ? "from the Factory page" : finding.decision.by}: ${finding.decision.choice}`}`}`);
+                    lines.push(`        ${finding.id} ${finding.severity}: ${finding.title}${finding.resolution === null ? (holdsPlan(design, finding) ? " (unresolved)" : " (goes to the Builder)") : ` → ${finding.resolution.as}${finding.decision === null ? "" : `, ${finding.decision.by === "page" ? "from the Factory page" : finding.decision.by}: ${finding.decision.choice}`}`}`);
                   }
                 }
                 const plan = factory.plans.find((entry) => entry.taskKey === task.key);
