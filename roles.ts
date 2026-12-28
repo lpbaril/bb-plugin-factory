@@ -662,7 +662,7 @@ const PLAN_DESIGN_REVIEW = `## Design review of your plan
 - Answers the person gave to keep an assumption carry over when the question stays word for word the same.`;
 
 /** Added for a Planner whose factory has fix checks on. */
-const PLAN_FIX_CHECKS = `- From round ${FULL_DESIGN_ROUNDS + 1} of one review, a re-check is a fix check: only its Blockers hold the plan. Its Majors go to the Builder with the plan. If a Blocker makes you post a new plan anyway, fix the Majors that are quick and resolve them as **fix**; leave the rest unresolved. Change only what a finding needs: every new passage is one more thing to get wrong.`;
+const PLAN_FIX_CHECKS = `- From round ${FULL_DESIGN_ROUNDS + 1} of one review, a re-check is a fix check: only its Blockers hold the plan. Its Majors go to the Builder with the plan and your note, however you resolve them. If a Blocker makes you post a new plan anyway, fix the Majors that are quick and resolve them as **fix**; leave the rest unresolved. Change only what a finding needs: every new passage is one more thing to get wrong.`;
 
 /** The Planner's other endings, for factories with tracks on. */
 const PLAN_OUTCOMES = `## When there's no plan to write
