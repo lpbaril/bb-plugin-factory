@@ -3982,8 +3982,8 @@ export default async function plugin(bb: BbPluginApi) {
       if ((as === "contest" || as === "escalate") && note.trim().length < 10) {
         throw new PluginCliError(as === "contest" ? "A contest needs its evidence in --note: the file and symbol, or the plan's own words." : "An escalation needs --note to say what only the person knows.", { code: "design_resolution_note" });
       }
-      // In a fix check a Major only holds the plan while it's escalated, so changing it would drop the person's answer.
-      if (round.fixCheck && finding.decision !== null) {
+      // Resolving it again would erase the person's answer, and could pass the plan without the fix they asked for.
+      if (finding.decision !== null) {
         throw new PluginCliError(`The person already answered ${findingId}: ${finding.decision.choice === "keep" ? "keep the plan as it is" : "fix it, in a new READY plan"}.`, { code: "design_finding_decided" });
       }
       const at = new Date().toISOString();

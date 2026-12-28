@@ -6405,6 +6405,26 @@ test('a Blocker in a fix check still holds the plan until the Planner settles it
   assert.deepEqual((await read()).plans[0].carried.map(entry => entry.id), ['3.codebase-details.1'], 'a Major from an earlier fix check is still carried');
 });
 
+test('in a normal round too, the Planner can\'t undo the person\'s answer', async t => {
+  const { harness, markReady, record, read } = await designFixture(t);
+  await markReady('plan_1');
+  await record('thr_d1', 'Zoom Out', finding(1, 'Blocker', 'No rounding rule'));
+  await record('thr_d2', 'Comprehension');
+  await record('thr_d3', 'Codebase Details');
+  const resolve = as => harness.behavior.runCli(['design-resolve', 'TEST-1', '--finding', '1.zoom-out.1', '--as', as, '--note', 'Only the person knows this'], { threadId: 'thr_planner' });
+  const decide = choice => harness.behavior.runCli(['design-decide', 'TEST-1', choice, '--finding', '1.zoom-out.1']);
+  assert.equal((await resolve('escalate')).exitCode, 0);
+  assert.equal((await resolve('escalate')).exitCode, 0, 'still the Planner\'s to change before the person answers');
+  assert.equal((await decide('fix')).exitCode, 0);
+  for (const as of ['contest', 'escalate', 'fix']) assert.match((await resolve(as)).stderr, /The person already answered 1\.zoom-out\.1: fix it, in a new READY plan/, as);
+  let factory = await read();
+  assert.equal(factory.designRounds.at(-1).findings[0].decision.choice, 'fix');
+  assert.equal(factory.plans[0].reviewedCommentId, null, 'the plan still waits for the fix');
+  assert.equal((await decide('keep')).exitCode, 0, 'the person can still change their own answer');
+  factory = await read();
+  assert.equal(factory.plans[0].reviewedCommentId, 'plan_1');
+});
+
 test('a lens reading the plan for the first time makes the round a full one', async t => {
   const { markReady, spawns, read } = await designFixture(t, { designFixChecksEnabled: true, designRounds: twoRounds() });
   await markReady('plan_3', readyPlan('\nTouches `src/auth/login.ts`.'));
